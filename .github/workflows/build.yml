@@ -61,11 +61,11 @@ jobs:
           restore-keys: |
             horizon-pickup-c666da0-${{ runner.os }}-
 
-      - name: Build Starter & Print Pickup / Item Name APIs
-        run: |
-          cargo horizon-mod build --wasm
-          FILE=".horizon/sdk/api/crates/horizon-mod-vocab/generated/mod_api_generated.rs"
-          echo "=== ITEM / STACK DISPLAY NAME ==="
-          grep -rn --exclude-dir=target -C 3 -E "fn (hover_name|display_name|custom_name|name|rarity)\(" .horizon/sdk/api/crates/horizon-mod-vocab/src/item/ .horizon/sdk/api/crates/horizon-mod-vocab/src/host/items.rs || true
-          echo "=== PICKUP / ENTITY / ITEM HOOKS ==="
-          grep -n -C 4 -E "fn .*(pickup|take_item|item_entity|inventory|container|slot).*\(" "$FILE" | head -n 120 || true
+      - name: Build Pick Up Notifier .hmod
+        run: cargo horizon-mod build --wasm
+
+      - name: Upload .hmod Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pickup-notifier-mod
+          path: target/horizon-mod/*.hmod
