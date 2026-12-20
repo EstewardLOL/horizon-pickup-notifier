@@ -1,0 +1,71 @@
+name: Build Pick Up Notifier
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Restore cargo-horizon-mod binary (2026-12-20)
+        id: cache-tool
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/cargo-horizon-mod
+          key: cargo-horizon-mod-${{ runner.os }}-v2-c666da0
+
+      - name: Install Horizon Mod Tooling
+        if: steps.cache-tool.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
+
+      - name: Save cargo-horizon-mod binary
+        if: always() && steps.cache-tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/cargo-horizon-mod
+          key: cargo-horizon-mod-${{ runner.os }}-v2-c666da0
+
+      - name: Pin 2026-12-20 (c666da0) SDK SHA
+        run: |
+          SDK_SHA=$(git ls-remote https://github.com/horizon-rust/horizon.git refs/tags/nightly-source/2026-12-20-c666da0 | awk '{print $1}')
+          if [ -z "$SDK_SHA" ]; then
+            SDK_SHA=$(git ls-remote https://github.com/horizon-rust/horizon.git refs/heads/main | awk '{print $1}')
+          fi
+          sed -i "s/^sdk = .*/sdk = \"$SDK_SHA\"/" Cargo.toml
+
+      - name: Cache Horizon SDK (c666da0)
+        uses: actions/cache@v4
+        with:
+          path: .horizon/sdk
+          key: horizon-sdk-c666da0-${{ runner.os }}
+
+      - name: Cache Rustup + Cargo Group Target (c666da0)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/horizon-mod/group
+          key: horizon-pickup-c666da0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'src/**') }}
+          restore-keys: |
+            horizon-pickup-c666da0-${{ runner.os }}-
+
+      - name: Build Starter & Print Pickup / Item Name APIs
+        run: |
+          cargo horizon-mod build --wasm
+          FILE=".horizon/sdk/api/crates/horizon-mod-vocab/generated/mod_api_generated.rs"
+          echo "=== ITEM / STACK DISPLAY NAME ==="
+          grep -rn --exclude-dir=target -C 3 -E "fn (hover_name|display_name|custom_name|name|rarity)\(" .horizon/sdk/api/crates/horizon-mod-vocab/src/item/ .horizon/sdk/api/crates/horizon-mod-vocab/src/host/items.rs || true
+          echo "=== PICKUP / ENTITY / ITEM HOOKS ==="
+          grep -n -C 4 -E "fn .*(pickup|take_item|item_entity|inventory|container|slot).*\(" "$FILE" | head -n 120 || true
