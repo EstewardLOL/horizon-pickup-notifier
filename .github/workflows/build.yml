@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       probe_only:
-        description: "Print exact Rust signatures for our target hooks & DrawContext"
+        description: "Print exact event structs, DrawContext trait & ClientHost methods"
         required: false
         type: boolean
         default: false
@@ -57,7 +57,7 @@ jobs:
 
           if [[ "${{ inputs.probe_only }}" == "true" ]] || [[ ! -f src/lib.rs ]]; then
             echo "run_probe=true" >> "$GITHUB_OUTPUT"
-            echo "Mode: exact signature probe"
+            echo "Mode: exact struct & trait probe"
           else
             echo "run_probe=false" >> "$GITHUB_OUTPUT"
             echo "Mode: full check/test/clippy/WASM build"
@@ -105,10 +105,8 @@ jobs:
           path: .horizon/sdk
           key: horizon-sdk-${{ runner.os }}-${{ env.HORIZON_REV }}
 
-      - name: Exact Rust Signature Probe (Dec 20)
+      - name: Exact Struct & Trait Probe (Dec 20)
         if: steps.mode.outputs.run_probe == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -uo pipefail
@@ -119,162 +117,100 @@ jobs:
           mkdir -p "$WORK/api"
           SDK_TAG="sdk-${HORIZON_REV}"
 
-          sec() { printf '\n=== %s ===\n' "$1" >> "$OUT"; }
-
           gh release download "$SDK_TAG" \
             --repo horizon-rust/horizon \
             --pattern "api-source.tar.xz" \
-            --pattern "sdk.json" \
             --dir "$WORK" >/dev/null 2>&1
           tar -xf "$WORK/api-source.tar.xz" -C "$WORK/api"
 
-          sec "1. sdk.json toolchain & build"
-          python3 - "$WORK/sdk.json" >> "$OUT" 2>&1 <<'PY'
-          import json, sys
-          d = json.load(open(sys.argv[1]))
-          print("build:", d.get("build"))
-          print("toolchain:", d.get("toolchain"))
-          print("content_api:", d.get("content_api"))
-          print("package_format:", d.get("package_format"))
-          PY
+          echo "=== 1. horizon-mod-api/Cargo.toml ===" >> "$OUT"
+          cat "$WORK/api/crates/horizon-mod-api/Cargo.toml" >> "$OUT"
 
-          sec "2. cargo-horizon-mod template/native/lib.rs & api.toml"
-          python3 - "$HORIZON_REV" >> "$OUT" 2>&1 <<'PY'
-          import base64, json, os, sys, urllib.request
-          rev = sys.argv[1]
-          hdr = {"Accept": "application/vnd.github+json", "User-Agent": "horizon-probe"}
-          tok = os.environ.get("GH_TOKEN", "")
-          if tok:
-              hdr["Authorization"] = f"Bearer {tok}"
-          for p in [
-              "crates/cargo-horizon-mod/template/native/lib.rs",
-              "crates/cargo-horizon-mod/template/native/api.toml",
-          ]:
-              url = f"https://api.github.com/repos/horizon-rust/horizon/contents/{p}?ref={rev}"
-              with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=30) as r:
-                  txt = base64.b64decode(json.load(r)["content"]).decode("utf-8", "replace")
-              print(f"-- {p} --\n{txt}")
-          PY
-
-          sec "3. EXACT HOOK SIGNATURES (generated/ or api/crates/horizon-mod-vocab/)"
           python3 - "$WORK/api" >> "$OUT" 2>&1 <<'PY'
           import pathlib, re, sys
           root = pathlib.Path(sys.argv[1])
-          targets = [
-              "client_take_item_entity",
-              "client_tick_post",
-              "client_level_unload",
-              "render_gui_post",
-              "gui_render_post",
-              "register_gui_layers",
-              "gui_layer_draw",
-              "register_configs",
-              "config_loading",
-              "config_reloading",
-          ]
-          # Search hook trait definitions in horizon-mod-vocab/generated and horizon-mod-api/generated
-          files = list(root.rglob("*.rs"))
-          def show_fn(needle):
-              pat = re.compile(rf'\bfn\s+{re.escape(needle)}\s*\(')
-              found = 0
-              for f in files:
-                  if "src/hooks/" in str(f):
-                      continue
-                  if "tests" in str(f) or "fixture" in str(f):
-                      continue
-                  txt = f.read_text(errors="replace")
-                  if needle not in txt:
-                      continue
-                  lines = txt.splitlines()
-                  for i, l in enumerate(lines):
-                      if pat.search(l):
-                          print(f"\n-- {f.relative_to(root)}:{i+1} --")
-                          for j in range(i, min(len(lines), i + 12)):
-                              print(lines[j][:160])
-                              if "{" in lines[j] or ";" in lines[j]:
-                                  if j > i or ";" in lines[j] or "{" in lines[j]:
-                                      break
-                          found += 1
-                          if found >= 2:
-                              return
-              if not found:
-                  print(f"\n-- {needle}: NOT FOUND --")
+          gen = root / "crates/horizon-mod-vocab/generated/mod_api_generated.rs"
+          txt = gen.read_text(errors="replace")
+          lines = txt.splitlines()
 
-          for t in targets:
-              show_fn(t)
-          PY
-
-          sec "4. DrawContext, Corners, ClientHost & Entity/Config structs"
-          python3 - "$WORK/api" >> "$OUT" 2>&1 <<'PY'
-          import pathlib, re, sys
-          root = pathlib.Path(sys.argv[1])
-          files = [f for f in root.rglob("*.rs") if "tests" not in str(f) and "fixture" not in str(f)]
-
-          def dump_impl_methods(type_pat, method_pat, limit=25):
-              tp = re.compile(type_pat)
-              mp = re.compile(method_pat)
-              hits = []
-              for f in files:
-                  txt = f.read_text(errors="replace")
-                  if not tp.search(txt):
-                      continue
-                  lines = txt.splitlines()
-                  in_impl = False
-                  for i, l in enumerate(lines):
-                      if tp.search(l):
-                          in_impl = True
-                      if in_impl and mp.search(l):
-                          hits.append(f"{f.relative_to(root)}:{i+1}: {l.strip()[:140]}")
-                          if len(hits) >= limit:
-                              return hits
-              return hits
-
-          print("-- DrawContext methods --")
-          for h in dump_impl_methods(r'impl.*DrawContext', r'pub fn (size|fill|rect|text|native_|item_stack|draw_)', 25):
-              print(" ", h)
-
-          print("-- ClientHost methods (entity/player/debug/corner/item) --")
-          for h in dump_impl_methods(r'pub trait ClientHost|impl.*ClientHost', r'fn (entity|local_player|player|debug_overlay|native_corner|item_|display_name|gui_scale|window|fps)', 30):
-              print(" ", h)
-
-          print("-- ConfigFiles / ModConfig / ConfigKind / GuiLayer / GuiLayerPlacement --")
-          for name in ["pub struct ModConfig", "pub enum ConfigKind", "pub struct ConfigRegistration", "pub struct GuiLayer", "pub enum GuiLayerPlacement", "pub struct ClientEntity", "pub enum EntitySnapshot", "pub struct ItemStack", "pub struct CornerLayout", "pub struct Corners"]:
-              found = False
-              for f in files:
-                  txt = f.read_text(errors="replace")
-                  if name in txt:
-                      lines = txt.splitlines()
-                      for i, l in enumerate(lines):
-                          if name in l:
-                              print(f"\n[{f.relative_to(root)}:{i+1}]")
-                              for j in range(i, min(len(lines), i + 16)):
-                                  print("  " + lines[j][:140])
-                                  if lines[j].strip() == "}" or lines[j].strip() == "};":
-                                      break
-                              found = True
+          def dump_block(header, max_lines=40):
+              pat = re.compile(header)
+              for i, l in enumerate(lines):
+                  if pat.search(l):
+                      print(f"\n--- {l.strip()} (line {i+1}) ---")
+                      for j in range(i, min(len(lines), i + max_lines)):
+                          print(lines[j][:160])
+                          if j > i and (lines[j].strip() == "}" or lines[j].strip() == "};"):
                               break
+                      return
+              print(f"\n--- NOT FOUND: {header} ---")
+
+          print("\n=== 2. EVENT STRUCTS ===")
+          for name in [
+              "ClientTakeItemEntityEvent",
+              "ClientTickPostEvent",
+              "ClientLevelUnloadEvent",
+              "RenderGuiPostEvent",
+              "RegisterGuiLayersEvent",
+              "GuiLayerDrawEvent",
+              "RegisterConfigsEvent",
+              "ConfigLoadingEvent",
+              "ConfigReloadingEvent",
+          ]:
+              dump_block(rf'pub struct {name}\b', 25)
+
+          print("\n=== 3. DrawContext TRAIT ===")
+          dump_block(r'pub trait DrawContext\b', 90)
+
+          print("\n=== 4. ItemEntityRef / EntityRef / ItemStack / ConfigFile ===")
+          files = [f for f in root.rglob("*.rs") if "tests" not in str(f) and "fixture" not in str(f)]
+          for pat_str in [
+              r'impl\s+ItemEntityRef\b',
+              r'impl\s+EntityRef\b',
+              r'pub struct ModConfig\b',
+              r'pub struct ConfigFile\b',
+              r'pub struct ConfigEntry\b',
+          ]:
+              found = False
+              pat = re.compile(pat_str)
+              for f in files:
+                  ft = f.read_text(errors="replace")
+                  fl = ft.splitlines()
+                  for i, l in enumerate(fl):
+                      if pat.search(l):
+                          print(f"\n--- {f.relative_to(root)}:{i+1} {l.strip()} ---")
+                          count = 0
+                          for j in range(i + 1, min(len(fl), i + 120)):
+                              s = fl[j].strip()
+                              if s.startswith("pub fn ") or s.startswith("pub "):
+                                  print(" ", s[:140])
+                                  count += 1
+                              if count >= 22 or (s == "}" and not fl[j].startswith(" ")):
+                                  break
+                          found = True
+                          break
                   if found:
                       break
+              if not found:
+                  print(f"\n--- NOT FOUND: {pat_str} ---")
+
+          print("\n=== 5. ClientHost & ItemStack KEY METHODS ===")
+          for i, l in enumerate(lines):
+              if re.search(r'^\s*fn\s+(entity|item_entity|local_player|player_id|debug_overlay|native_corner|gui_scale|window_size|item_name|display_name|xp_orb|experience_orb|arrow|entity_type|entity_kind)\b', l):
+                  print(f"L{i+1}: {l.strip()[:145]}")
           PY
 
-          sec "5. horizon-mod-vocab/src/hooks/client_take_item_entity + mod_configs full signature hints"
-          grep -nE 'pub struct|pub enum|pub fn|fn ' \
-            "$WORK/api/crates/horizon-mod-vocab/src/client/gui_layers.rs" \
-            "$WORK/api/crates/horizon-mod-vocab/src/client/hud_layout.rs" \
-            "$WORK/api/crates/horizon-mod-vocab/src/client/extras_hud.rs" 2>/dev/null \
-            | head -n 60 >> "$OUT" || true
+          echo "" >> "$OUT"
+          echo "=== 6. config_files.rs (types) & ItemStack struct ===" >> "$OUT"
+          grep -nE '^\s*pub (struct|enum|fn) ' \
+            "$WORK/api/crates/horizon-mod-vocab/src/content/config_files.rs" 2>/dev/null | head -n 30 >> "$OUT" || true
+          grep -nE '^\s*pub (fn|struct) ' \
+            "$WORK/api/crates/horizon-mod-vocab/src/item.rs" 2>/dev/null | head -n 30 >> "$OUT" || true
 
-          # Cap at 28 KB
-          ORIG=$(wc -c < "$OUT")
-          if [[ "$ORIG" -gt 28672 ]]; then
-            head -c 28672 "$OUT" > "$RUNNER_TEMP/cut.txt"
-            printf '\n[TRUNCATED at 28 KB; raw was %s bytes]\n' "$ORIG" >> "$RUNNER_TEMP/cut.txt"
-            mv "$RUNNER_TEMP/cut.txt" "$OUT"
-          fi
           wc -lc "$OUT"
           cat "$OUT"
 
-      - name: Upload exact signature probe
+      - name: Upload exact struct probe
         if: steps.mode.outputs.run_probe == 'true'
         uses: actions/upload-artifact@v4
         with:
