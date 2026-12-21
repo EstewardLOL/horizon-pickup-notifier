@@ -17,24 +17,62 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Restore cargo-horizon-mod binary (2026-12-20)
+        id: cache-tool
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/cargo-horizon-mod
+          key: cargo-horizon-mod-${{ runner.os }}-v2-c666da0
+
+      - name: Install Horizon Mod Tooling
+        if: steps.cache-tool.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
+
+      - name: Save cargo-horizon-mod binary
+        if: always() && steps.cache-tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/cargo-horizon-mod
+          key: cargo-horizon-mod-${{ runner.os }}-v2-c666da0
+
+      - name: Pin 2026-12-20 (c666da0) SDK SHA
+        run: |
+          SDK_SHA=$(git ls-remote https://github.com/horizon-rust/horizon.git refs/tags/nightly-source/2026-12-20-c666da0 | awk '{print $1}')
+          if [ -z "$SDK_SHA" ]; then
+            SDK_SHA=$(git ls-remote https://github.com/horizon-rust/horizon.git refs/heads/main | awk '{print $1}')
+          fi
+          echo "SDK SHA: $SDK_SHA"
+          sed -i "s/^sdk = .*/sdk = \"$SDK_SHA\"/" Cargo.toml
+
       - name: Cache Horizon SDK (c666da0)
         uses: actions/cache@v4
         with:
           path: .horizon/sdk
           key: horizon-sdk-c666da0-${{ runner.os }}
 
-      - name: Print coords-hud + Config + Client Chat + Command APIs
-        run: |
-          echo "=== COORDS-HUD SOURCE ==="
-          rm -rf _mods
-          git clone --depth 1 https://github.com/horizon-rust/horizon-mods.git _mods
-          find _mods/native/coords-hud/src -type f -exec head -n 300 {} + || true
+      - name: Cache Rustup + Cargo Group Target (c666da0)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/horizon-mod/group
+          key: horizon-pickup-c666da0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'src/**') }}
+          restore-keys: |
+            horizon-pickup-c666da0-${{ runner.os }}-
 
-          echo "=== HOST/CONFIG.RS ==="
-          cat .horizon/sdk/api/crates/horizon-mod-vocab/src/host/config.rs || true
+      - name: Build Pick Up Notifier .hmod
+        run: cargo horizon-mod build --wasm
 
-          echo "=== HOST/CLIENT_TEXT.RS ==="
-          cat .horizon/sdk/api/crates/horizon-mod-vocab/src/host/client_text.rs || true
-
-          echo "=== CLIENT COMMAND REGISTRAR & HOOKS ==="
-          grep -rn --exclude-dir=target -C 4 -E "fn register_.*command|fn (client_command|run_client_command|chat_send|command_send)" .horizon/sdk/api/crates/ | head -n 100 || true
+      - name: Upload .hmod Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pickup-notifier-mod
+          path: target/horizon-mod/*.hmod
