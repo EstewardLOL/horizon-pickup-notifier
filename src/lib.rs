@@ -8,11 +8,11 @@ use std::sync::Mutex;
 
 use mod_api::{
     self, ClientHost, ClientLevelUnloadEvent, ClientTakeItemEntityEvent, ClientTickPostEvent,
-    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, DrawContext, Host,
-    HostSide, Hooks, Identifier, ItemRarity as ApiRarity, RegisterConfigsEvent, RenderGuiPostEvent,
+    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, DrawContext, HostSide, Hooks,
+    Identifier, RegisterConfigsEvent, RenderGuiPostEvent,
 };
 
-use crate::config::{CONFIG_FILE_NAME, Config};
+use crate::config::Config;
 use crate::tracker::{ItemRarity, NotificationEntry, PickupEvent, PickupKind, PickupTracker, argb};
 
 const MOD_ID: &str = "pick_up_notifier";
@@ -30,7 +30,7 @@ pub struct PickUpNotifier {
 
 impl PickUpNotifier {
     fn apply_config(&self, file: &ConfigFile) {
-        if file.mod_id != MOD_ID || file.file != CONFIG_FILE_NAME {
+        if file.mod_id != MOD_ID || file.kind != ConfigKind::Client {
             return;
         }
         let parsed = Config::from_toml(&file.text);
@@ -46,12 +46,11 @@ impl PickUpNotifier {
 #[mod_api::horizon_mod]
 impl Hooks for PickUpNotifier {
     fn register_configs(&self, _host: HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
-        event.configs.push(mod_api::Config {
-            mod_id: MOD_ID.to_string(),
-            kind: ConfigKind::Client,
-            file: CONFIG_FILE_NAME.to_string(),
-            default: Config::default_toml(),
-        });
+        event.configs.push(mod_api::Config::new(
+            MOD_ID,
+            ConfigKind::Client,
+            Config::default_toml(),
+        ));
     }
 
     fn config_loading(&self, _host: HostSide<'_>, event: &mut ConfigLoadingEvent<'_>) {
@@ -81,19 +80,21 @@ impl Hooks for PickUpNotifier {
                 };
                 let item_id = stack.item().id(host);
                 let count = if event.amount > 0 {
-                    event.amount as u32
+                    event.amount.unsigned_abs()
                 } else {
                     stack.count()
                 };
-                let rarity = map_rarity(stack.rarity(host));
-                PickupEvent::new(PickupKind::item(&item_id, None, rarity), count)
+                PickupEvent::new(
+                    PickupKind::item(&item_id, None, ItemRarity::Common),
+                    count,
+                )
             }
             "minecraft:experience_orb" => {
-                let amount = event.amount.max(1) as u32;
+                let amount = event.amount.max(1).unsigned_abs();
                 PickupEvent::new(PickupKind::Xp, amount)
             }
             "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident" => {
-                let count = event.amount.max(1) as u32;
+                let count = event.amount.max(1).unsigned_abs();
                 PickupEvent::new(PickupKind::arrow(&type_id, None), count)
             }
             _ => return,
@@ -143,15 +144,6 @@ impl Hooks for PickUpNotifier {
     }
 }
 
-fn map_rarity(rarity: ApiRarity) -> ItemRarity {
-    match rarity {
-        ApiRarity::Common => ItemRarity::Common,
-        ApiRarity::Uncommon => ItemRarity::Uncommon,
-        ApiRarity::Rare => ItemRarity::Rare,
-        ApiRarity::Epic => ItemRarity::Epic,
-    }
-}
-
 fn draw_notifications(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
@@ -186,8 +178,7 @@ fn draw_notifications(
 
         let label = entry.formatted_label();
         let text_w = draw.text_width(&label) * scale;
-        let has_leading_icon = config.show_icons;
-        let content_w = if has_leading_icon {
+        let content_w = if config.show_icons {
             icon_size + icon_gap + text_w
         } else {
             text_w

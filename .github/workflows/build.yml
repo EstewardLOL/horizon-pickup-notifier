@@ -104,6 +104,22 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Print Config/Rarity signatures (only on failure)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set +e
+          WORK="$RUNNER_TEMP/sig-hints"
+          mkdir -p "$WORK"
+          gh release download "sdk-${HORIZON_REV}" --repo horizon-rust/horizon --pattern "api-source.tar.xz" --dir "$WORK" >/dev/null 2>&1
+          tar -xf "$WORK/api-source.tar.xz" -C "$WORK"
+          echo "=== game.rs Config impl ==="
+          sed -n '278,330p' "$WORK/crates/horizon-mod-vocab/src/game.rs"
+          echo "=== resource.rs rarity() ==="
+          sed -n '215,245p' "$WORK/crates/horizon-mod-vocab/src/content/resource.rs"
+
   release:
     name: Create GitHub Release
     needs: build
