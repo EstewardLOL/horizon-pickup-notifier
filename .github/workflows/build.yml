@@ -25,7 +25,7 @@ env:
 
 jobs:
   build:
-    name: Check, Test, Lint & Build WASM
+    name: Probe, Check, Test, Lint & Build WASM
     runs-on: ubuntu-latest
 
     steps:
@@ -83,6 +83,158 @@ jobs:
         with:
           path: .horizon/sdk
           key: horizon-sdk-${{ runner.os }}-${{ env.HORIZON_REV }}
+
+      - name: Probe Dec 20 settings, rarity, text & client APIs (full, 320 KB ceiling)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set +e
+          OUT="probe.txt"
+          RAW="$RUNNER_TEMP/probe-raw.txt"
+          : > "$RAW"
+          WORK="$RUNNER_TEMP/dec20-probe"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+
+          if [[ -d .horizon/sdk/api/crates/horizon-mod-vocab ]]; then
+            API="$PWD/.horizon/sdk/api"
+            echo "Using cached SDK API at $API" >> "$RAW"
+          else
+            gh release download "sdk-${HORIZON_REV}" \
+              --repo horizon-rust/horizon \
+              --pattern "api-source.tar.xz" \
+              --dir "$WORK" >/dev/null 2>&1
+            tar -xf "$WORK/api-source.tar.xz" -C "$WORK"
+            API="$WORK"
+            echo "Downloaded api-source.tar.xz for ${HORIZON_REV}" >> "$RAW"
+          fi
+
+          python3 - "$API" >> "$RAW" 2>&1 <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(sys.argv[1])
+          vocab = root / "crates/horizon-mod-vocab"
+          gen = vocab / "generated/mod_api_generated.rs"
+          gen_host = vocab / "generated/mod_api_generated_host.rs"
+
+          def dump_file(rel, title=None):
+              p = root / rel
+              if not p.exists():
+                  print(f"\n--- MISSING: {rel} ---")
+                  return
+              text = p.read_text(errors="replace")
+              lines = text.splitlines()
+              print(f"\n\n=== FILE: {title or rel} ({len(lines)} lines, {len(text)} bytes) ===")
+              for i, l in enumerate(lines, 1):
+                  print(f"{i}: {l}")
+
+          def grep_files(files, pattern, before=1, after=4, title=""):
+              print(f"\n\n=== GREP: {title} ===")
+              rx = re.compile(pattern)
+              for f in files:
+                  if not f.exists():
+                      continue
+                  lines = f.read_text(errors="replace").splitlines()
+                  hits = [i for i, l in enumerate(lines) if rx.search(l)]
+                  if not hits:
+                      continue
+                  print(f"\n-- {f.relative_to(root)} ({len(hits)} hits) --")
+                  shown = set()
+                  for i in hits:
+                      for j in range(max(0, i - before), min(len(lines), i + after + 1)):
+                          if j not in shown:
+                              shown.add(j)
+                              print(f"  {j+1}: {lines[j]}")
+
+          src_files = sorted(
+              f for f in (root / "crates/horizon-mod-vocab/src").rglob("*.rs")
+              if not str(f).endswith("_tests.rs") and "fixtures" not in str(f) and "src/hooks/" not in str(f)
+          )
+
+          print("============================================================")
+          print("1. SETTINGS UI (Options > Mods > Config button)")
+          print("============================================================")
+          setting_files = sorted(
+              f for f in root.rglob("*.rs")
+              if "setting" in f.name.lower()
+              and not str(f).endswith("_tests.rs")
+              and "fixtures" not in str(f)
+              and "src/hooks/" not in str(f)
+          )
+          print("Setting files found:", [str(f.relative_to(root)) for f in setting_files])
+          for f in setting_files:
+              dump_file(str(f.relative_to(root)))
+
+          grep_files(
+              [gen, gen_host, root / "crates/horizon-mod-api/src/lib.rs"] + src_files,
+              r'register_setting|SettingSpec|SettingKind|SettingChoice|SettingValue|setting_changed|SettingChangedEvent|fn setting_(bool|f64|i64|i32|u32|choice|color|text|string|int|float|enum)\b',
+              before=1, after=4,
+              title="All register_setting / Setting* / setting_* signatures"
+          )
+
+          print("\n============================================================")
+          print("2. LIVE ITEM RARITY & STACK METADATA (resource.rs)")
+          print("============================================================")
+          dump_file("crates/horizon-mod-vocab/src/content/resource.rs")
+
+          print("\n============================================================")
+          print("3. ItemStack (display_name, enchantments, rarity, derives)")
+          print("============================================================")
+          dump_file("crates/horizon-mod-vocab/src/item/item_stack.rs")
+
+          print("\n============================================================")
+          print("4. Text (plain-string conversion, Display, literal)")
+          print("============================================================")
+          dump_file("crates/horizon-mod-vocab/src/text/mod.rs")
+
+          print("\n============================================================")
+          print("5. CLIENT VIEW, GAME MODE, LOCAL PLAYER & HUD HELPERS")
+          print("============================================================")
+          for rel in [
+              "crates/horizon-mod-vocab/src/host/client_view.rs",
+              "crates/horizon-mod-vocab/src/host/menus.rs",
+              "crates/horizon-mod-vocab/src/client/extras_hud.rs",
+              "crates/horizon-mod-vocab/src/client/extras.rs",
+              "crates/horizon-mod-vocab/src/host/draw.rs",
+              "crates/horizon-mod-vocab/src/hooks/setting_changed.rs",
+          ]:
+              dump_file(rel)
+
+          grep_files(
+              [gen_host] + src_files,
+              r'fn (local_player|game_mode|game_type|is_creative|abilities|entity_id|is_local|as_entity|player_game_mode|creative)\b',
+              before=0, after=3,
+              title="local_player / game_mode / creative / entity_id"
+          )
+
+          grep_files(
+              [gen_host],
+              r'impl (EntityRef|PlayerRef|ItemEntityRef)\b|pub fn (id|entity|kind|name|uuid|game_mode|game_type|stack|experience)\s*\(',
+              before=0, after=2,
+              title="EntityRef / PlayerRef / ItemEntityRef methods"
+          )
+          PY
+
+          ORIG=$(wc -c < "$RAW")
+          # Safety cap: 320,000 bytes (~80K tokens, strictly under 100K tokens).
+          LIMIT=320000
+          if [[ "$ORIG" -gt "$LIMIT" ]]; then
+            head -c "$LIMIT" "$RAW" > "$OUT"
+            printf '\n\n[SAFETY TRUNCATION at 320 KB (~80K tokens); raw was %s bytes]\n' "$ORIG" >> "$OUT"
+          else
+            cp "$RAW" "$OUT"
+          fi
+          echo "=== PROBE READY ==="
+          wc -lc "$OUT"
+
+      - name: Upload settings + rarity probe artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dec20-settings-rarity-probe
+          path: probe.txt
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Check if cached SDK is ready for pre-build checks
         id: sdk
