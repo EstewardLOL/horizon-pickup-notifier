@@ -23,10 +23,11 @@ jobs:
           path: .horizon/sdk
           key: horizon-sdk-c666da0-${{ runner.os }}
 
-      - name: Print SettingSpec::choice + Command Usage Syntax
+      - name: Print Exact SettingSpec + Command Usage Parser
         run: |
-          echo "=== SETTING SPEC ==="
-          grep -rn --exclude-dir=target -C 12 "pub fn choice(" .horizon/sdk/api/crates/ || true
-          echo "=== COMMAND STRUCT & USAGE PARSER ==="
-          grep -rn --exclude-dir=target -A 45 "pub struct Command\b" .horizon/sdk/api/crates/ || true
-          grep -rn --exclude-dir=target -C 15 "fn parse_usage\|CommandUsage\|own_usages\|greedy" .horizon/sdk/api/crates/horizon-mod-vocab/src/ | head -n 100 || true
+          echo "=== SETTING_SPEC ==="
+          grep -rl --exclude-dir=target "struct SettingSpec\b" .horizon/sdk/api/crates/ | xargs head -n 180 || true
+          echo "=== COMMAND TYPES TAIL ==="
+          cat .horizon/sdk/api/crates/horizon-mod-vocab/src/command/types.rs || true
+          echo "=== COMMAND USAGE PARSER ==="
+          grep -rn -C 15 '"greedy"\|"word"\|"string"' .horizon/sdk/api/crates/horizon-mod-vocab/src/command/ | head -n 120 || true
