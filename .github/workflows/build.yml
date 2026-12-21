@@ -57,7 +57,7 @@ jobs:
 
           if [[ "${{ inputs.probe_only }}" == "true" ]] || [[ ! -f src/lib.rs ]]; then
             echo "run_probe=true" >> "$GITHUB_OUTPUT"
-            echo "Mode: compact SDK probe"
+            echo "Mode: focused SDK probe"
           else
             echo "run_probe=false" >> "$GITHUB_OUTPUT"
             echo "Mode: full check/test/clippy/WASM build"
@@ -105,7 +105,7 @@ jobs:
           path: .horizon/sdk
           key: horizon-sdk-${{ runner.os }}-${{ env.HORIZON_REV }}
 
-      - name: Compact Probe of Dec 20 Horizon SDK APIs
+      - name: Focused Probe of Dec 20 Hooks, HUD & WASM Rules
         if: steps.mode.outputs.run_probe == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -113,44 +113,26 @@ jobs:
         run: |
           set -uo pipefail
           OUT="probe.txt"
-          RAW="$RUNNER_TEMP/probe-raw.txt"
-          : > "$RAW"
+          : > "$OUT"
           WORK="$RUNNER_TEMP/dec20-probe"
           rm -rf "$WORK"
           mkdir -p "$WORK"
           SDK_TAG="sdk-${HORIZON_REV}"
 
           sec() {
-            printf '\n=== %s ===\n' "$1" >> "$RAW"
+            printf '\n=== %s ===\n' "$1" >> "$OUT"
           }
 
-          sec "1. DOWNLOAD & sdk.json"
           gh release download "$SDK_TAG" \
             --repo horizon-rust/horizon \
-            --pattern "api-source.tar.xz" \
             --pattern "calls.json" \
-            --pattern "sdk.json" \
-            --dir "$WORK" >> "$RAW" 2>&1
+            --pattern "api-source.tar.xz" \
+            --dir "$WORK" >/dev/null 2>&1
           mkdir -p "$WORK/api"
-          tar -xf "$WORK/api-source.tar.xz" -C "$WORK/api" >> "$RAW" 2>&1
-          python3 - "$WORK/sdk.json" >> "$RAW" 2>&1 <<'PY'
-          import json, sys
-          d = json.load(open(sys.argv[1]))
-          print("keys:", list(d.keys()))
-          for k, v in d.items():
-              if isinstance(v, (str, int, float, bool)) or v is None:
-                  print(f"  {k}: {v}")
-              elif isinstance(v, dict):
-                  print(f"  {k}: dict({len(v)}) keys={list(v.keys())[:10]}")
-              elif isinstance(v, list):
-                  print(f"  {k}: list({len(v)})")
-          PY
+          tar -xf "$WORK/api-source.tar.xz" -C "$WORK/api"
 
-          sec "2. api-source.tar.xz LAYOUT (depth 3)"
-          find "$WORK/api" -maxdepth 3 -not -path '*/target/*' | sort | head -n 60 >> "$RAW" 2>&1
-
-          sec "3. MANIFEST & WASM RULES (snippets only)"
-          python3 - "$HORIZON_REV" >> "$RAW" 2>&1 <<'PY'
+          sec "1. WASM MANIFEST & 'inconsistent code declaration' RULE"
+          python3 - "$HORIZON_REV" >> "$OUT" 2>&1 <<'PY'
           import base64, json, os, re, sys, urllib.request
           rev = sys.argv[1]
           hdr = {"Accept": "application/vnd.github+json", "User-Agent": "horizon-probe"}
@@ -162,104 +144,139 @@ jobs:
               with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=30) as r:
                   return json.load(r)
 
-          tree = get(f"https://api.github.com/repos/horizon-rust/horizon/git/trees/{rev}?recursive=1")
-          paths = sorted(t["path"] for t in tree.get("tree", []) if t["type"] == "blob")
-          print("cargo-horizon-mod files:", [p for p in paths if p.startswith("crates/cargo-horizon-mod/")][:30])
-          print("manifest files:", [p for p in paths if "mod-manifest" in p or "manifest" in p and "mod" in p][:20])
-          print("hook files:", [p for p in paths if "mod-vocab/src/hooks" in p][:20])
+          def get_text(path):
+              obj = get(f"https://api.github.com/repos/horizon-rust/horizon/contents/{path}?ref={rev}")
+              return base64.b64decode(obj["content"]).decode("utf-8", "replace")
 
-          pat = re.compile(r'inconsistent code declaration|fn build_wasm|\[wasm\]|fn cmd_check|fn check_manifest|capabilities', re.I)
-          checked = 0
-          for p in paths:
-              if not (p.startswith("crates/cargo-horizon-mod/src/") or p.startswith("crates/horizon-mod-manifest/src/")):
-                  continue
-              if not p.endswith(".rs"):
-                  continue
-              checked += 1
-              if checked > 15:
-                  break
+          for path in [
+              "crates/horizon-mod-package/src/manifest/wasm.rs",
+              "crates/cargo-horizon-mod/src/wasm.rs",
+          ]:
               try:
-                  txt = base64.b64decode(get(f"https://api.github.com/repos/horizon-rust/horizon/contents/{p}?ref={rev}")["content"]).decode("utf-8", "replace")
-              except Exception:
-                  continue
-              lines = txt.splitlines()
-              hits = [i for i, l in enumerate(lines) if pat.search(l)]
-              if not hits:
-                  continue
-              print(f"\n-- {p} ({len(lines)} lines) --")
-              shown = set()
-              for idx in hits[:4]:
-                  for j in range(max(0, idx - 6), min(len(lines), idx + 12)):
-                      if j not in shown:
-                          shown.add(j)
-                          print(f"{j+1}: {lines[j][:140]}")
-              if len(shown) > 65:
-                  break
+                  txt = get_text(path)
+                  lines = txt.splitlines()
+                  print(f"\n-- {path} ({len(lines)} lines) --")
+                  if len(lines) <= 130:
+                      print("\n".join(f"{i+1}: {l}" for i, l in enumerate(lines)))
+                  else:
+                      pat = re.compile(r'inconsistent|pub fn|\[wasm\]|\[native\]|dylink|crate.type|horizon-mod\.toml|mod\.wasm|capabilities|fn build|fn check|src/lib\.rs|horizon_mod', re.I)
+                      shown = set()
+                      for i, l in enumerate(lines):
+                          if pat.search(l):
+                              for j in range(max(0, i-1), min(len(lines), i+4)):
+                                  if j not in shown:
+                                      shown.add(j)
+                                      print(f"{j+1}: {lines[j][:140]}")
+                                  if len(shown) >= 90:
+                                      break
+                          if len(shown) >= 90:
+                              break
+              except Exception as e:
+                  print(f"-- {path} err: {e}")
+
+          for path in ["crates/cargo-horizon-mod/src/cli.rs", "crates/cargo-horizon-mod/src/dev.rs", "crates/cargo-horizon-mod/src/main.rs"]:
+              try:
+                  txt = get_text(path)
+                  lines = txt.splitlines()
+                  hits = [i for i, l in enumerate(lines) if "inconsistent code declaration" in l or ("build" in l and "wasm" in l)]
+                  if hits:
+                      print(f"\n-- {path} (hits={len(hits)}) --")
+                      shown = set()
+                      for i in hits[:4]:
+                          for j in range(max(0, i-5), min(len(lines), i+8)):
+                              if j not in shown:
+                                  shown.add(j)
+                                  print(f"{j+1}: {lines[j][:140]}")
+              except Exception as e:
+                  print(f"-- {path} err: {e}")
           PY
 
-          sec "4. horizon-mod-api PUBLIC SIGNATURES (compact)"
-          find "$WORK/api" -path '*horizon-mod-api/src/*.rs' | sort | while read -r f; do
-            echo "-- ${f#$WORK/api/} --" >> "$RAW"
-            grep -nE '^\s*pub(\(crate\))?\s+(fn|trait|struct|enum|mod|type)\b' "$f" | head -n 45 >> "$RAW" 2>&1 || true
-          done
+          sec "2. MATCHING HOOK FILES (crates/horizon-mod-vocab/src/hooks/)"
+          python3 - "$HORIZON_REV" >> "$OUT" 2>&1 <<'PY'
+          import json, os, re, sys, urllib.request
+          rev = sys.argv[1]
+          hdr = {"Accept": "application/vnd.github+json", "User-Agent": "horizon-probe"}
+          tok = os.environ.get("GH_TOKEN", "")
+          if tok:
+              hdr["Authorization"] = f"Bearer {tok}"
 
-          sec "5. calls.json COMPACT MATCHES (max 140 lines)"
-          python3 - "$WORK/calls.json" >> "$RAW" 2>&1 <<'PY'
+          def get(url):
+              with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=30) as r:
+                  return json.load(r)
+
+          tree = get(f"https://api.github.com/repos/horizon-rust/horizon/git/trees/{rev}?recursive=1")
+          hooks = sorted(
+              t["path"].split("/")[-1].removesuffix(".rs")
+              for t in tree.get("tree", [])
+              if t["type"] == "blob" and t["path"].startswith("crates/horizon-mod-vocab/src/hooks/") and t["path"].endswith(".rs")
+          )
+          print(f"Total hook files: {len(hooks)}")
+          pat = re.compile(r'pick|collect|take_item|item_entity|inv|slot|xp|exp|orb|arrow|proj|hud|render|draw|overlay|gui|screen|tick|frame|client|toast|notif|equip|loot|drop|held|container|menu|config|setting|save|load', re.I)
+          matched = [h for h in hooks if pat.search(h)]
+          print(f"Matching ({len(matched)}):")
+          print(", ".join(matched))
+          PY
+
+          sec "3. horizon-mod-api GENERATED & CORE EXPORTS (excluding parts/tests/fixtures)"
+          find "$WORK/api/crates/horizon-mod-api/generated" -maxdepth 3 | sort | head -n 40 >> "$OUT" 2>&1 || true
+          echo "-- horizon-mod-api/src (non-parts) --" >> "$OUT"
+          find "$WORK/api/crates/horizon-mod-api/src" -type f -name '*.rs' \
+            -not -path '*/parts/*' -not -path '*_tests*' -not -path '*_fixtures*' | sort >> "$OUT" 2>&1
+          echo "-- ClientHost / Hud / render / draw / text / rect / item_icon / setting in generated/ --" >> "$OUT"
+          grep -rnE 'pub (trait|fn) .*(hud|overlay|draw|render|rect|text|icon|sprite|pickup|collect|inventory|xp|experience|arrow|tick|frame|setting|config|storage|toast|notify|client_host|ClientHost)' \
+            "$WORK/api/crates/horizon-mod-api/generated" "$WORK/api/crates/horizon-mod-api/src" \
+            --exclude-dir=parts --exclude='*_tests*' --exclude='*_fixtures*' 2>/dev/null \
+            | head -n 90 >> "$OUT" || true
+
+          sec "4. calls.json COMPACT SUMMARY"
+          python3 - "$WORK/calls.json" >> "$OUT" 2>&1 <<'PY'
           import json, re, sys
           data = json.load(open(sys.argv[1]))
           if isinstance(data, dict):
               print("top keys:", list(data.keys()))
               for k, v in data.items():
-                  if isinstance(v, (list, dict)):
-                      print(f"  {k}: {type(v).__name__}({len(v)})")
-          pat = re.compile(r'pickup|pick_up|collect|take_item|inventory|hud|overlay|draw_|render_|_rect|sprite|item_icon|draw_text|text_width|client_tick|xp|experience|orb|arrow|toast|notify|storage|config|clipboard', re.I)
+                  print(f"  {k}: {type(v).__name__}({len(v) if hasattr(v,'__len__') else v})")
+          pat = re.compile(r'pickup|pick_up|collect|take_item|item_entity|inventory|slot|xp|experience|orb|arrow|hud|overlay|draw_|render_|fill_rect|blit|sprite|icon|text_width|font|gui_width|gui_height|screen|client_tick|frame|toast|notify|storage|config|setting', re.I)
 
-          items = []
-          def walk(x, path=""):
-              if isinstance(x, dict):
-                  s = json.dumps(x)
-                  if ("name" in x or "id" in x or "sig" in x or "signature" in x) and len(s) < 600:
-                      if pat.search(s):
-                          items.append((path, x.get("name") or x.get("id") or "", s[:160]))
+          hits = []
+          def scan(obj, p=""):
+              if isinstance(obj, dict):
+                  # If dict has simple name/sig
+                  if any(k in obj for k in ("name", "call", "id", "fn")):
+                      name = str(obj.get("name") or obj.get("call") or obj.get("id") or obj.get("fn") or "")
+                      if name and pat.search(name):
+                          side = obj.get("side", obj.get("host", ""))
+                          sig = obj.get("sig", obj.get("signature", obj.get("params", "")))
+                          hits.append(f"[{p}] {name} ({side}) {str(sig)[:90]}")
                           return
-                  for k, v in x.items():
-                      walk(v, f"{path}.{k}" if path else k)
-              elif isinstance(x, list):
-                  for v in x:
-                      walk(v, path)
+                  for k, v in obj.items():
+                      scan(v, f"{p}.{k}" if p else k)
+              elif isinstance(obj, list):
+                  for v in obj:
+                      scan(v, p)
 
-          walk(data)
-          print(f"matching entries: {len(items)} (showing up to 140)")
-          seen = set()
-          shown = 0
-          for path, name, s in items:
-              key = (path, name)
-              if key in seen and name:
-                  continue
-              seen.add(key)
-              print(f"[{path}] {s}")
-              shown += 1
-              if shown >= 140:
-                  break
+          scan(data)
+          print(f"matched names: {len(hits)}")
+          for line in hits[:120]:
+              print(line)
           PY
 
-          sec "6. cargo horizon-mod hooks (focused queries, max 15 each)"
-          for q in pickup inventory hud draw text rect tick xp arrow toast storage config; do
-            echo "-- hooks $q --" >> "$RAW"
-            cargo horizon-mod hooks "$q" --all 2>&1 | head -n 15 >> "$RAW" || true
+          sec "5. cargo horizon-mod hooks (focused)"
+          for q in pickup collect hud draw text rect xp arrow inventory toast storage setting; do
+            echo "-- hooks $q --" >> "$OUT"
+            cargo horizon-mod hooks "$q" --all 2>&1 | head -n 10 >> "$OUT" || true
           done
 
-          # Hard cap output at 32 KB so it is always easy to paste (~8K tokens max)
-          head -c 32768 "$RAW" > "$OUT"
-          ORIG_BYTES=$(wc -c < "$RAW")
-          OUT_BYTES=$(wc -c < "$OUT")
-          if [[ "$ORIG_BYTES" -gt "$OUT_BYTES" ]]; then
-            printf '\n[TRUNCATED at 32 KB; raw was %s bytes]\n' "$ORIG_BYTES" >> "$OUT"
+          # Hard cap at 32 KB
+          ORIG_BYTES=$(wc -c < "$OUT")
+          if [[ "$ORIG_BYTES" -gt 32768 ]]; then
+            head -c 32768 "$OUT" > "$RUNNER_TEMP/probe-cut.txt"
+            printf '\n[TRUNCATED at 32 KB; raw was %s bytes]\n' "$ORIG_BYTES" >> "$RUNNER_TEMP/probe-cut.txt"
+            mv "$RUNNER_TEMP/probe-cut.txt" "$OUT"
           fi
 
           echo "=== PROBE READY ==="
           wc -lc "$OUT"
-          echo "=== FULL probe.txt CONTENT ==="
           cat "$OUT"
 
       - name: Upload compact Dec 20 SDK probe output
