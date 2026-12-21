@@ -204,19 +204,23 @@ fn has_enchantments(host: &dyn Host, stack: &ItemStack) -> bool {
     false
 }
 
+fn eq_nbt_str<T: PartialEq + for<'a> From<&'a str>>(s: &T, lit: &'static str) -> bool {
+    *s == T::from(lit)
+}
+
 fn detect_rarity(host: &dyn Host, stack: &ItemStack, item_id: &str) -> Rarity {
     let mut rarity = fallback_vanilla_rarity(item_id);
 
     if let Some(id) = ComponentId::new("minecraft:rarity")
         && let Some(Tag::String(s)) = ItemResource::of(stack).value(host, &id)
     {
-        if s.eq_ignore_ascii_case("epic") {
+        if eq_nbt_str(s, "epic") || eq_nbt_str(s, "minecraft:epic") {
             rarity = Rarity::Epic;
-        } else if s.eq_ignore_ascii_case("rare") {
+        } else if eq_nbt_str(s, "rare") || eq_nbt_str(s, "minecraft:rare") {
             rarity = Rarity::Rare;
-        } else if s.eq_ignore_ascii_case("uncommon") {
+        } else if eq_nbt_str(s, "uncommon") || eq_nbt_str(s, "minecraft:uncommon") {
             rarity = Rarity::Uncommon;
-        } else if s.eq_ignore_ascii_case("common") {
+        } else if eq_nbt_str(s, "common") || eq_nbt_str(s, "minecraft:common") {
             rarity = Rarity::Common;
         }
     }
@@ -352,7 +356,6 @@ impl Hooks for PickupNotifier {
                             format!("Already blacklisted: {id}")
                         } else {
                             st.custom_blacklist.push(id.clone());
-                            // Immediately clear any matching notification currently on screen
                             st.entries.retain(|e| e.key.0 != id);
                             format!("Blacklisted: {id} (session only)")
                         }
