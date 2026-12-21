@@ -25,7 +25,7 @@ env:
 
 jobs:
   build:
-    name: Check, Test, Lint & Build WASM
+    name: Build WASM, Verify, Test & Lint
     runs-on: ubuntu-latest
 
     steps:
@@ -84,20 +84,17 @@ jobs:
           path: .horizon/sdk
           key: horizon-sdk-${{ runner.os }}-${{ env.HORIZON_REV }}
 
-      - name: Run cargo horizon-mod check
-        run: cargo horizon-mod check
+      - name: Build sandboxed WebAssembly .hmod
+        run: cargo horizon-mod build --wasm
+
+      - name: Verify packaged .hmod artifact
+        run: cargo horizon-mod check "target/horizon-mod/${MOD_ID}.hmod"
 
       - name: Run unit tests
         run: cargo test
 
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
-
-      - name: Build sandboxed WebAssembly .hmod
-        run: cargo horizon-mod build --wasm
-
-      - name: Verify packaged .hmod artifact
-        run: cargo horizon-mod check "target/horizon-mod/${MOD_ID}.hmod"
 
       - name: Upload .hmod artifact
         uses: actions/upload-artifact@v4
@@ -106,33 +103,6 @@ jobs:
           path: target/horizon-mod/${{ env.MOD_ID }}.hmod
           if-no-files-found: error
           retention-days: 30
-
-      - name: Print API signature hints (only on build failure)
-        if: failure()
-        shell: bash
-        run: |
-          set +e
-          WORK="$RUNNER_TEMP/api-hints"
-          mkdir -p "$WORK"
-          if [[ -d .horizon/sdk/api ]]; then
-            API="$PWD/.horizon/sdk/api"
-          else
-            gh release download "sdk-${HORIZON_REV}" --repo horizon-rust/horizon --pattern "api-source.tar.xz" --dir "$WORK" >/dev/null 2>&1
-            tar -xf "$WORK/api-source.tar.xz" -C "$WORK"
-            API="$WORK"
-          fi
-          echo "=== ItemStack methods ==="
-          grep -nE 'pub fn (item|count|rarity|name|display_name|hover_name|is_empty)\b' "$API/crates/horizon-mod-vocab/src/item/item_stack.rs" "$API/crates/horizon-mod-vocab/src/content/resource.rs" 2>/dev/null | head -n 25
-          echo "=== ItemRarity enum ==="
-          grep -nA 12 'pub enum ItemRarity' "$API/crates/horizon-mod-vocab/src/content/resource.rs" "$API/crates/horizon-mod-vocab/src/content/content_declarations.rs" 2>/dev/null | head -n 20
-          echo "=== Identifier constructors ==="
-          grep -rnE 'pub fn (parse|new|try_new|from_str)\b' "$API/crates/horizon-core/src/" "$API/crates/horizon-mod-vocab/src/" 2>/dev/null | grep -i ident | head -n 20
-          echo "=== Host/ClientHost item_key & local_player/debug/corner ==="
-          grep -rnE 'fn (item_key|local_player|player_id|debug_overlay_visible|native_corner_shown)\b' "$API/crates/horizon-mod-vocab/" 2>/dev/null | head -n 20
-          echo "=== mod_api re-exports (Config / ItemRarity / Identifier / Hooks) ==="
-          grep -nE 'pub use .*(Config|ItemRarity|Identifier|Hooks|HostSide|DrawContext)' "$API/crates/horizon-mod-api/src/lib.rs" 2>/dev/null | head -n 20
-        env:
-          GH_TOKEN: ${{ github.token }}
 
   release:
     name: Create GitHub Release
