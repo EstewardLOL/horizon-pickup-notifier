@@ -20,12 +20,12 @@ env:
   # Exact Nightly 2026-12-20 (c666da0) commit SHA.
   # Keep this in sync with [package.metadata.horizon].sdk in Cargo.toml.
   HORIZON_REV: c666da0ce8ba97d5542e9d321d40f9df10455e29
-  MOD_ID: pick_up_notifier
+  ARTIFACT_NAME: horizon-pickup-notifier-wasm
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
-    name: Build WASM, Verify, Test & Lint
+    name: Check, Test, Lint & Build WASM
     runs-on: ubuntu-latest
 
     steps:
@@ -84,37 +84,67 @@ jobs:
           path: .horizon/sdk
           key: horizon-sdk-${{ runner.os }}-${{ env.HORIZON_REV }}
 
-      - name: Build sandboxed WebAssembly .hmod
-        run: cargo horizon-mod build --wasm
+      - name: Check if cached SDK is ready for pre-build checks
+        id: sdk
+        shell: bash
+        run: |
+          if [[ -d .horizon/sdk/api/crates/horizon-mod-api ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "SDK not cached yet; fast checks will run right after build --wasm fetches .horizon/sdk/."
+          fi
 
-      - name: Locate and verify packaged .hmod artifact
-        id: pkg
+      - name: Fast pre-build checks (manifest, tests, clippy)
+        if: steps.sdk.outputs.ready == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          echo "=== target/horizon-mod/ contents ==="
-          ls -la target/horizon-mod/
-          hmod="$(find target/horizon-mod -maxdepth 1 -type f -name "${MOD_ID}*.hmod" | sort | head -n1)"
-          if [[ -z "$hmod" ]]; then
-            echo "::error::No ${MOD_ID}*.hmod file found in target/horizon-mod/"
+          if grep -qE '^\s*\[wasm\]' horizon-mod.toml; then
+            cargo horizon-mod check
+          else
+            echo "Skipping pre-build 'cargo horizon-mod check' (source repo has no [wasm] table yet; packaged .hmod is checked after build --wasm)."
+          fi
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Build sandboxed WebAssembly .hmod
+        run: cargo horizon-mod build --wasm
+
+      - name: Locate and verify packaged .hmod artifact(s)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          hmods=(target/horizon-mod/*.hmod)
+          if [[ ${#hmods[@]} -eq 0 ]]; then
+            echo "=== target/horizon-mod/ contents ==="
+            ls -la target/horizon-mod/ || true
+            echo "::error::No *.hmod file found in target/horizon-mod/"
             exit 1
           fi
-          echo "Found packaged mod: $hmod"
-          cargo horizon-mod check "$hmod"
-          echo "hmod_path=$hmod" >> "$GITHUB_OUTPUT"
+          echo "=== target/horizon-mod/ contents ==="
+          ls -la target/horizon-mod/
+          for hmod in "${hmods[@]}"; do
+            echo "Verifying packaged mod: $hmod"
+            cargo horizon-mod check "$hmod"
+          done
 
-      - name: Run unit tests
-        run: cargo test
-
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Run tests & clippy (cold SDK cache fallback)
+        if: steps.sdk.outputs.ready != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test
+          cargo clippy --all-targets -- -D warnings
 
       - name: Upload .hmod artifact
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.MOD_ID }}-wasm
-          path: ${{ steps.pkg.outputs.hmod_path }}
-          if-no-files-found: error
+          name: ${{ env.ARTIFACT_NAME }}
+          path: target/horizon-mod/*.hmod
+          if-no-files-found: warn
           retention-days: 30
 
   release:
@@ -132,7 +162,7 @@ jobs:
       - name: Download built .hmod artifact
         uses: actions/download-artifact@v4
         with:
-          name: ${{ env.MOD_ID }}-wasm
+          name: ${{ env.ARTIFACT_NAME }}
           path: dist
 
       - name: Prepare versioned .hmod file
@@ -140,14 +170,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          hmods=(dist/*.hmod)
+          if [[ ${#hmods[@]} -eq 0 ]]; then
+            echo "=== dist/ contents ==="
+            ls -la dist/ || true
+            echo "::error::No *.hmod file found in downloaded artifact."
+            exit 1
+          fi
           tag_version="${GITHUB_REF_NAME#v}"
           manifest_version="$(grep -E '^version\s*=' horizon-mod.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          manifest_id="$(grep -E '^id\s*=' horizon-mod.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
           if [[ "$tag_version" != "$manifest_version" ]]; then
             echo "::warning::Tag version ($tag_version) differs from horizon-mod.toml version ($manifest_version); using tag version."
           fi
-          src_hmod="$(find dist -maxdepth 1 -type f -name '*.hmod' | sort | head -n1)"
-          asset_name="${MOD_ID}-${tag_version}.hmod"
-          asset_path="dist/${asset_name}"
+          src_hmod="${hmods[0]}"
+          asset_id="${manifest_id:-$(basename "$src_hmod" .hmod)}"
+          asset_path="dist/${asset_id}-${tag_version}.hmod"
           if [[ "$src_hmod" != "$asset_path" ]]; then
             mv "$src_hmod" "$asset_path"
           fi
