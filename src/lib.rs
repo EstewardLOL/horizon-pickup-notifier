@@ -5,12 +5,14 @@ use std::sync::Mutex;
 
 use config::{COLOR_LABELS, CORNER_LABELS, Config};
 use mod_api::{
-    self, ClientHost, ClientTickPostEvent, Command, CommandEvent, ComponentId, EquipmentSlot,
-    Flow, GuiLayerPostEvent, Hooks, Host, ItemResource, ItemStack, RegisterClientCommandsEvent,
-    Registrar, RegistrationContext, SettingSpec, Tag, Text,
+    self, ClientHost, ClientTickPostEvent, Command, CommandEvent, ComponentId, ConfigFileError,
+    ConfigPath, EquipmentSlot, Flow, GuiLayerPostEvent, Hooks, Host, ItemResource, ItemStack,
+    RegisterClientCommandsEvent, Registrar, RegistrationContext, SettingSpec, Tag, Text,
 };
 
 const ID: &str = "pickup_notifier";
+const BLACKLIST_FILE: &str = "blacklist.txt";
+const XP_ENTRY_ID: &str = "__xp__";
 const COMMAND_ROOTS: [&str; 2] = ["pickupnotifier", "pun"];
 const COMMAND_USAGES: [&str; 12] = [
     "pickupnotifier",
@@ -34,9 +36,11 @@ const BASE_ROW_GAP: f32 = 2.0;
 const BASE_ICON_GAP: f32 = 4.0;
 const BASE_BG_PAD_X: f32 = 3.0;
 const FADE_TICKS: u64 = 16; // Smooth 0.8s fade-out
+const BUCKET_WINDOW_TICKS: u8 = 4; // Absorb 1-2 tick server slot splits
 
 const COLOR_UNCOMMON_RARE: u32 = 0xFF55_FFFF; // Aqua / Cyan
 const COLOR_EPIC: u32 = 0xFFFF_55FF;          // Light Purple
+const COLOR_XP: u32 = 0xFF80_FF20;            // Vanilla XP green
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Rarity {
@@ -69,12 +73,17 @@ impl Rarity {
 }
 
 #[derive(Clone)]
+enum EntryKind {
+    Item { stack: ItemStack, rarity: Rarity },
+    Xp,
+}
+
+#[derive(Clone)]
 struct PickupEntry {
     key: (String, String),
     name: String,
-    stack: ItemStack,
+    kind: EntryKind,
     added: u32,
-    rarity: Rarity,
     updated_tick: u64,
 }
 
@@ -82,11 +91,18 @@ struct PickupEntry {
 struct State {
     tick: u64,
     warmup_ticks: u8,
-    screen_cooldown: u8,
-    snapshot: Option<HashMap<(String, String), u32>>,
+    snapshot: Option<HashMap<String, u32>>,
+    prev_xp: Option<(i32, f32, i32)>,
     entries: Vec<PickupEntry>,
-    /// Custom item IDs added at runtime via `/pickupnotifier blacklist add <id>` (session memory).
+    /// Persistent custom blacklist loaded from `horizon-mod-data/pickup_notifier/blacklist.txt`.
     custom_blacklist: Vec<String>,
+    blacklist_loaded: bool,
+    /// Short sliding windows so bucket scoop / pour-out transforms never trigger fake pickups
+    /// even if the server sends the empty-bucket and filled-bucket slot updates 1–2 ticks apart.
+    suppress_filled_buckets: u32,
+    suppress_filled_ttl: u8,
+    suppress_empty_buckets: u32,
+    suppress_empty_ttl: u8,
 }
 
 #[derive(Default)]
@@ -113,11 +129,82 @@ fn normalize_item_id(raw: &str) -> Option<String> {
     }
 }
 
+fn blacklist_path() -> Option<ConfigPath> {
+    ConfigPath::try_from(BLACKLIST_FILE.to_owned()).ok()
+}
+
+/// Returns `Some(list)` once definitively loaded (including `NotFound` = empty file).
+/// Returns `None` if called before a world/context allows `data_files()` so we retry later.
+fn try_load_blacklist(host: &dyn ClientHost) -> Option<Vec<String>> {
+    let path = blacklist_path()?;
+    match host.data_files().read(&path) {
+        Ok(bytes) => {
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Some(Vec::new());
+            };
+            let mut list: Vec<String> = Vec::new();
+            for id in text.lines().filter_map(normalize_item_id) {
+                if !list.contains(&id) {
+                    list.push(id);
+                }
+            }
+            Some(list)
+        }
+        Err(ConfigFileError::NotFound) => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+fn save_blacklist(host: &dyn ClientHost, list: &[String]) -> Result<(), ConfigFileError> {
+    let path = blacklist_path().ok_or(ConfigFileError::InvalidPath)?;
+    let content = list.join("\n");
+    host.data_files().write(&path, content.as_bytes())
+}
+
 fn is_arrow(item_id: &str) -> bool {
     matches!(
         item_id,
         "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:tipped_arrow"
     )
+}
+
+fn is_filled_bucket(item_id: &str) -> bool {
+    matches!(
+        item_id,
+        "minecraft:water_bucket"
+            | "minecraft:lava_bucket"
+            | "minecraft:powder_snow_bucket"
+            | "minecraft:milk_bucket"
+            | "minecraft:cod_bucket"
+            | "minecraft:salmon_bucket"
+            | "minecraft:pufferfish_bucket"
+            | "minecraft:tropical_fish_bucket"
+            | "minecraft:axolotl_bucket"
+            | "minecraft:tadpole_bucket"
+    )
+}
+
+fn xp_needed_for_level(level: i32) -> i32 {
+    if level >= 30 {
+        112 + (level - 30) * 9
+    } else if level >= 15 {
+        37 + (level - 15) * 5
+    } else {
+        7 + level.max(0) * 2
+    }
+}
+
+fn total_xp_from_level_progress(level: i32, progress: f32) -> i32 {
+    let l = level.max(0) as f64;
+    let base = if level >= 30 {
+        4.5 * l * l - 162.5 * l + 2220.0
+    } else if level >= 15 {
+        2.5 * l * l - 40.5 * l + 360.0
+    } else {
+        l * l + 6.0 * l
+    };
+    let partial = progress.clamp(0.0, 1.0) * xp_needed_for_level(level) as f32;
+    (base + partial as f64).round() as i32
 }
 
 fn fallback_vanilla_rarity(item_id: &str) -> Rarity {
@@ -210,11 +297,11 @@ fn detect_rarity(host: &dyn Host, stack: &ItemStack, item_id: &str) -> Rarity {
     rarity
 }
 
-/// Counts main inventory, offhand, AND all 4 equipped armor slots so equipping,
-/// unequipping, or swapping armor/elytra has net delta 0 (no fake pickups).
-fn gather_inventory(
-    host: &dyn ClientHost,
-) -> Option<HashMap<(String, String), (u32, String, ItemStack, Rarity)>> {
+/// Lightweight per-tick snapshot: only counts items by canonical `item_id` (plus keeps one
+/// sample `ItemStack` per ID), deferring `hover_name()` and `detect_rarity()` calls strictly
+/// to items that actually increased in count. Includes offhand + all 4 armor slots so armor
+/// equipping/swapping has net delta 0.
+fn gather_counts(host: &dyn ClientHost) -> Option<(HashMap<String, u32>, HashMap<String, ItemStack>)> {
     let player = host.local_player()?;
     let world: &dyn Host = host;
     let mut stacks = player.inventory(world)?;
@@ -232,36 +319,40 @@ fn gather_inventory(
         }
     }
 
-    let mut map: HashMap<(String, String), (u32, String, ItemStack, Rarity)> = HashMap::new();
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    let mut samples: HashMap<String, ItemStack> = HashMap::new();
     for stack in stacks {
         let item_id = stack.item().id(world);
         if item_id == "minecraft:air" {
             continue;
         }
-        let mut name = host.hover_name(&stack);
-        if name.trim().is_empty() {
-            name = item_id
-                .split(':')
-                .next_back()
-                .unwrap_or(&item_id)
-                .replace('_', " ");
-        }
-        let key = (item_id.clone(), name.clone());
         let cnt = stack.count();
-        map.entry(key)
-            .and_modify(|e| e.0 = e.0.saturating_add(cnt))
-            .or_insert_with(|| {
-                let rarity = detect_rarity(world, &stack, &item_id);
-                (cnt, name, stack, rarity)
-            });
+        counts
+            .entry(item_id.clone())
+            .and_modify(|c| *c = c.saturating_add(cnt))
+            .or_insert(cnt);
+        samples.entry(item_id).or_insert(stack);
     }
-    Some(map)
+    Some((counts, samples))
 }
 
 fn with_alpha(alpha: f32, argb: u32) -> u32 {
     let orig_a = ((argb >> 24) & 0xFF) as f32;
     let new_a = (orig_a * alpha.clamp(0.0, 1.0)).round() as u32;
     (new_a << 24) | (argb & 0x00FF_FFFF)
+}
+
+fn draw_xp_orb(draw: &mut dyn mod_api::DrawContext, x: f32, y: f32, size: f32, alpha: f32) {
+    let d = size * 0.72;
+    let ox = x + (size - d) * 0.5;
+    let oy = y + (size - d) * 0.5;
+    let rim = with_alpha(alpha, 0xFF3A_A614);
+    let core = with_alpha(alpha, 0xFF80_FF20);
+    let shine = with_alpha(alpha, 0xFFE8_FF80);
+    draw.fill([ox + d * 0.16, oy, d * 0.68, d], rim);
+    draw.fill([ox, oy + d * 0.16, d, d * 0.68], rim);
+    draw.fill([ox + d * 0.18, oy + d * 0.18, d * 0.64, d * 0.64], core);
+    draw.fill([ox + d * 0.24, oy + d * 0.22, d * 0.28, d * 0.28], shine);
 }
 
 #[mod_api::horizon_mod]
@@ -281,7 +372,7 @@ impl Hooks for PickupNotifier {
             SettingSpec::toggle("draw_sprites", "Show Item Icons", true),
             SettingSpec::choice("default_color", "Text Color", COLOR_LABELS, 0),
             SettingSpec::toggle("ignore_rarity", "Ignore Item Rarity Colors", false),
-            SettingSpec::toggle("show_experience", "Show Experience (Config Ready)", true),
+            SettingSpec::toggle("show_experience", "Show Experience", true),
             SettingSpec::toggle("show_arrows", "Show Recovered Arrows", true),
             SettingSpec::toggle("combine_entries", "Combine Repeated Pickups", true),
             SettingSpec::range("display_duration", "Display Duration (Seconds)", 1.0, 15.0, 0.5, 5.0),
@@ -291,8 +382,6 @@ impl Hooks for PickupNotifier {
         }
     }
 
-    /// Registers full subcommand trees for `/pickupnotifier` and `/pun` so Brigadier
-    /// validates subcommands cleanly without red `Incorrect argument` errors.
     fn register_client_commands(
         &self,
         _: &mut dyn ClientHost,
@@ -303,16 +392,25 @@ impl Hooks for PickupNotifier {
             .extend(COMMAND_USAGES.into_iter().map(Command::new));
     }
 
-    /// Handles `/pickupnotifier` (and `/pun`) `blacklist <add|remove|list|clear> [item_id]`.
     fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
         if own_command(event.command).is_none() || !host.on(ID) {
             return Flow::Continue;
         }
 
+        // Ensure persistent blacklist is loaded before mutating or listing it
+        let needs_load = !self.state.lock().unwrap_or_else(|e| e.into_inner()).blacklist_loaded;
+        if needs_load
+            && let Some(loaded) = try_load_blacklist(host)
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.custom_blacklist = loaded;
+            st.blacklist_loaded = true;
+        }
+
         let parts: Vec<&str> = event.command.split_whitespace().collect();
         let cfg = Config::from_host(host);
 
-        let reply = match parts.as_slice() {
+        let (reply, to_save): (String, Option<Vec<String>>) = match parts.as_slice() {
             [_, sub, action, raw_id]
                 if sub.eq_ignore_ascii_case("blacklist") && action.eq_ignore_ascii_case("add") =>
             {
@@ -320,14 +418,14 @@ impl Hooks for PickupNotifier {
                     Some(id) => {
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.custom_blacklist.iter().any(|b| b == &id) {
-                            format!("Already blacklisted: {id}")
+                            (format!("Already blacklisted: {id}"), None)
                         } else {
                             st.custom_blacklist.push(id.clone());
                             st.entries.retain(|e| e.key.0 != id);
-                            format!("Blacklisted: {id} (session only)")
+                            (format!("Blacklisted: {id}"), Some(st.custom_blacklist.clone()))
                         }
                     }
-                    None => "Invalid item ID.".to_owned(),
+                    None => ("Invalid item ID.".to_owned(), None),
                 }
             }
             [_, sub, action, raw_id]
@@ -336,29 +434,31 @@ impl Hooks for PickupNotifier {
             {
                 match normalize_item_id(raw_id) {
                     Some(id) => {
-                        let removed = {
+                        let (removed, snapshot) = {
                             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                             let before = st.custom_blacklist.len();
                             st.custom_blacklist.retain(|b| b != &id);
-                            st.custom_blacklist.len() != before
+                            (st.custom_blacklist.len() != before, st.custom_blacklist.clone())
                         };
                         if removed {
-                            if cfg.is_blacklisted(&id) {
+                            let msg = if cfg.is_default_blacklisted(&id) {
                                 format!(
-                                    "Removed from command blacklist: {id} (still in DEFAULT_BLACKLIST)"
+                                    "Removed from saved blacklist: {id} (still in DEFAULT_BLACKLIST)"
                                 )
                             } else {
                                 format!("Removed: {id}")
-                            }
-                        } else if cfg.is_blacklisted(&id) {
-                            format!(
-                                "{id} is in DEFAULT_BLACKLIST (src/config.rs), not the command list."
+                            };
+                            (msg, Some(snapshot))
+                        } else if cfg.is_default_blacklisted(&id) {
+                            (
+                                format!("{id} is in DEFAULT_BLACKLIST (src/config.rs), not the saved list."),
+                                None,
                             )
                         } else {
-                            format!("Item not found in blacklist: {id}")
+                            (format!("Item not found in blacklist: {id}"), None)
                         }
                     }
-                    None => "Invalid item ID.".to_owned(),
+                    None => ("Invalid item ID.".to_owned(), None),
                 }
             }
             [_, sub, action]
@@ -379,11 +479,12 @@ impl Hooks for PickupNotifier {
                         all.push(item.clone());
                     }
                 }
-                if all.is_empty() {
+                let msg = if all.is_empty() {
                     "Blacklist is empty.".to_owned()
                 } else {
                     format!("Blacklisted ({}): {}", all.len(), all.join(", "))
-                }
+                };
+                (msg, None)
             }
             [_, sub, action]
                 if sub.eq_ignore_ascii_case("blacklist")
@@ -395,13 +496,25 @@ impl Hooks for PickupNotifier {
                     st.custom_blacklist.clear();
                     n
                 };
-                format!("Cleared {count} custom blacklisted item(s).")
+                (format!("Cleared {count} blacklisted item(s)."), Some(Vec::new()))
             }
-            _ => "Usage: /pickupnotifier blacklist <add|remove|list|clear> [item_id] (alias: /pun)"
-                .to_owned(),
+            _ => (
+                "Usage: /pickupnotifier blacklist <add|remove|list|clear> [item_id] (alias: /pun)"
+                    .to_owned(),
+                None,
+            ),
         };
 
-        let _ = host.chat_line(Text::literal(reply));
+        let final_reply = if let Some(list) = to_save {
+            match save_blacklist(host, &list) {
+                Ok(()) => reply,
+                Err(e) => format!("{reply} (save failed: {e:?})"),
+            }
+        } else {
+            reply
+        };
+
+        let _ = host.chat_line(Text::literal(final_reply));
         Flow::Cancel
     }
 
@@ -410,96 +523,218 @@ impl Hooks for PickupNotifier {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.entries.clear();
             st.snapshot = None;
-            st.warmup_ticks = 10;
+            st.prev_xp = None;
+            st.warmup_ticks = 4;
             return;
+        }
+
+        let Some(player) = host.local_player() else {
+            // Truly left the world / title screen: reset cleanly
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.snapshot = None;
+            st.prev_xp = None;
+            st.warmup_ticks = 4;
+            st.suppress_filled_buckets = 0;
+            st.suppress_filled_ttl = 0;
+            st.suppress_empty_buckets = 0;
+            st.suppress_empty_ttl = 0;
+            st.entries.clear();
+            return;
+        };
+
+        // Lazy-load persistent blacklist once from horizon-mod-data/pickup_notifier/blacklist.txt
+        let needs_load = !self.state.lock().unwrap_or_else(|e| e.into_inner()).blacklist_loaded;
+        if needs_load
+            && let Some(loaded) = try_load_blacklist(host)
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.custom_blacklist = loaded;
+            st.blacklist_loaded = true;
         }
 
         let cfg = Config::from_host(host);
         let display_ticks = cfg.display_ticks();
         let playing = host.playing();
 
-        let current_inv = if host.local_player().is_some() {
-            gather_inventory(host)
-        } else {
-            None
-        };
+        let current_xp = player
+            .experience(host)
+            .map(|x| (x.level, x.progress, x.total));
+        let gathered = gather_counts(host);
 
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.tick = st.tick.saturating_add(1);
-        let now = st.tick;
+        // Compute which items actually increased before calling hover_name/detect_rarity
+        let (now, raw_deltas, xp_delta) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.tick = st.tick.saturating_add(1);
+            let now = st.tick;
 
-        st.entries
-            .retain(|e| now.saturating_sub(e.updated_tick) < display_ticks);
+            st.entries
+                .retain(|e| now.saturating_sub(e.updated_tick) < display_ticks);
 
-        let Some(inv_map) = current_inv else {
-            st.snapshot = None;
-            st.warmup_ticks = 10;
-            st.screen_cooldown = 0;
-            st.entries.clear();
-            return;
-        };
+            if st.suppress_filled_ttl > 0 {
+                st.suppress_filled_ttl -= 1;
+                if st.suppress_filled_ttl == 0 {
+                    st.suppress_filled_buckets = 0;
+                }
+            }
+            if st.suppress_empty_ttl > 0 {
+                st.suppress_empty_ttl -= 1;
+                if st.suppress_empty_ttl == 0 {
+                    st.suppress_empty_buckets = 0;
+                }
+            }
 
-        let new_counts: HashMap<(String, String), u32> =
-            inv_map.iter().map(|(k, v)| (k.clone(), v.0)).collect();
+            // On a transient None inventory spike, keep previous snapshot & entries intact
+            let Some((new_counts, _)) = gathered.as_ref() else {
+                return;
+            };
 
-        if st.snapshot.is_none() || st.warmup_ticks > 0 {
-            st.warmup_ticks = st.warmup_ticks.saturating_sub(1);
-            st.snapshot = Some(new_counts);
-            return;
-        }
+            // Warm up briefly only right after joining a world
+            if st.snapshot.is_none() || st.warmup_ticks > 0 {
+                st.warmup_ticks = st.warmup_ticks.saturating_sub(1);
+                st.snapshot = Some(new_counts.clone());
+                st.prev_xp = current_xp;
+                return;
+            }
 
-        if !playing {
-            st.screen_cooldown = 3;
-            st.snapshot = Some(new_counts);
-            return;
-        }
+            // Track XP delta safely
+            let mut xp_gain: u32 = 0;
+            if let Some((new_lvl, new_prog, new_total)) = current_xp {
+                if let Some((old_lvl, old_prog, old_total)) = st.prev_xp {
+                    if playing && cfg.show_experience {
+                        let calc_new = total_xp_from_level_progress(new_lvl, new_prog);
+                        let calc_old = total_xp_from_level_progress(old_lvl, old_prog);
+                        if new_total > old_total {
+                            xp_gain = (new_total - old_total) as u32;
+                        } else if new_total == old_total && calc_new > calc_old {
+                            xp_gain = (calc_new - calc_old) as u32;
+                        }
+                    }
+                }
+                st.prev_xp = Some((new_lvl, new_prog, new_total));
+            }
 
-        if st.screen_cooldown > 0 {
-            st.screen_cooldown -= 1;
-            st.snapshot = Some(new_counts);
-            return;
-        }
+            // While Inventory / Chest / Crafting / Pause / Chat is open, sync silently
+            if !playing {
+                st.snapshot = Some(new_counts.clone());
+                return;
+            }
 
-        let mut added_items: Vec<((String, String), u32, String, ItemStack, Rarity)> = Vec::new();
-        if let Some(prev) = st.snapshot.as_ref() {
-            for (key, (count, name, stack, rarity)) in &inv_map {
-                let old_count = prev.get(key).copied().unwrap_or(0);
-                if *count <= old_count {
+            let prev = st.snapshot.as_ref().unwrap();
+
+            // Record bucket transformations (handles same-tick AND 1-2 tick delayed server packets)
+            let old_empty = prev.get("minecraft:bucket").copied().unwrap_or(0);
+            let new_empty = new_counts.get("minecraft:bucket").copied().unwrap_or(0);
+            let lost_empty = old_empty.saturating_sub(new_empty);
+            if lost_empty > 0 {
+                st.suppress_filled_buckets = st.suppress_filled_buckets.saturating_add(lost_empty);
+                st.suppress_filled_ttl = BUCKET_WINDOW_TICKS;
+            }
+
+            let mut lost_filled: u32 = 0;
+            for (id, &old_c) in prev {
+                if is_filled_bucket(id) {
+                    let new_c = new_counts.get(id).copied().unwrap_or(0);
+                    lost_filled = lost_filled.saturating_add(old_c.saturating_sub(new_c));
+                }
+            }
+            if lost_filled > 0 {
+                st.suppress_empty_buckets = st.suppress_empty_buckets.saturating_add(lost_filled);
+                st.suppress_empty_ttl = BUCKET_WINDOW_TICKS;
+            }
+
+            let mut deltas: Vec<(String, u32)> = Vec::new();
+            for (item_id, &new_c) in new_counts {
+                let old_c = prev.get(item_id).copied().unwrap_or(0);
+                if new_c <= old_c {
                     continue;
                 }
-                let item_id = key.0.as_str();
-                if cfg.is_blacklisted(item_id) || st.custom_blacklist.iter().any(|b| b == item_id) {
+                let mut delta = new_c - old_c;
+
+                if cfg.is_default_blacklisted(item_id)
+                    || st.custom_blacklist.iter().any(|b| b == item_id)
+                {
                     continue;
                 }
                 if !cfg.show_arrows && is_arrow(item_id) {
                     continue;
                 }
-                added_items.push((
-                    key.clone(),
-                    *count - old_count,
-                    name.clone(),
-                    stack.clone(),
-                    *rarity,
-                ));
-            }
-        }
-        st.snapshot = Some(new_counts);
 
-        for (key, delta, name, stack, rarity) in added_items {
+                // Suppress filled bucket scoops matching a recent empty bucket loss
+                if is_filled_bucket(item_id) && st.suppress_filled_buckets > 0 {
+                    let cancel = delta.min(st.suppress_filled_buckets);
+                    st.suppress_filled_buckets -= cancel;
+                    delta -= cancel;
+                } else if item_id == "minecraft:bucket" && st.suppress_empty_buckets > 0 {
+                    // Suppress empty bucket returned from pouring out a filled bucket
+                    let cancel = delta.min(st.suppress_empty_buckets);
+                    st.suppress_empty_buckets -= cancel;
+                    delta -= cancel;
+                }
+
+                if delta > 0 {
+                    deltas.push((item_id.clone(), delta));
+                }
+            }
+
+            st.snapshot = Some(new_counts.clone());
+            (now, deltas, xp_gain)
+        };
+
+        if raw_deltas.is_empty() && xp_delta == 0 {
+            return;
+        }
+
+        // Resolve hover_name + rarity ONLY for items that actually increased (outside the lock)
+        let samples = gathered.map(|(_, s)| s).unwrap_or_default();
+        let mut resolved: Vec<((String, String), String, ItemStack, Rarity, u32)> = Vec::new();
+        for (item_id, delta) in raw_deltas {
+            let Some(stack) = samples.get(&item_id) else {
+                continue;
+            };
+            let mut name = host.hover_name(stack);
+            if name.trim().is_empty() {
+                name = item_id
+                    .split(':')
+                    .next_back()
+                    .unwrap_or(&item_id)
+                    .replace('_', " ");
+            }
+            let rarity = detect_rarity(host, stack, &item_id);
+            resolved.push(((item_id, name.clone()), name, stack.clone(), rarity, delta));
+        }
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, name, stack, rarity, delta) in resolved {
             if cfg.combine_entries
                 && let Some(existing) = st.entries.iter_mut().find(|e| e.key == key)
             {
                 existing.added = existing.added.saturating_add(delta);
-                existing.stack = stack;
-                existing.rarity = rarity;
+                existing.kind = EntryKind::Item { stack, rarity };
                 existing.updated_tick = now;
             } else {
                 st.entries.push(PickupEntry {
                     key,
                     name,
-                    stack,
+                    kind: EntryKind::Item { stack, rarity },
                     added: delta,
-                    rarity,
+                    updated_tick: now,
+                });
+            }
+        }
+
+        if xp_delta > 0 && cfg.show_experience {
+            let xp_key = (XP_ENTRY_ID.to_owned(), "Experience".to_owned());
+            if cfg.combine_entries
+                && let Some(existing) = st.entries.iter_mut().find(|e| e.key == xp_key)
+            {
+                existing.added = existing.added.saturating_add(xp_delta);
+                existing.updated_tick = now;
+            } else {
+                st.entries.push(PickupEntry {
+                    key: xp_key,
+                    name: "Experience".to_owned(),
+                    kind: EntryKind::Xp,
+                    added: xp_delta,
                     updated_tick: now,
                 });
             }
@@ -581,7 +816,19 @@ impl Hooks for PickupNotifier {
 
             let label = format!("{}x {}", entry.added, entry.name);
             let text_w = draw.text_width(&label);
-            let text_color = with_alpha(alpha, entry.rarity.color(cfg.default_color, cfg.ignore_rarity));
+            let base_color = match &entry.kind {
+                EntryKind::Item { rarity, .. } => {
+                    rarity.color(cfg.default_color, cfg.ignore_rarity)
+                }
+                EntryKind::Xp => {
+                    if cfg.ignore_rarity {
+                        cfg.default_color
+                    } else {
+                        COLOR_XP
+                    }
+                }
+            };
+            let text_color = with_alpha(alpha, base_color);
 
             let (text_x, icon_x, bg_x, bg_w) = if is_left {
                 let edge_x = margin + cfg.offset_x;
@@ -603,8 +850,16 @@ impl Hooks for PickupNotifier {
 
             draw.text(&label, [text_x, y + text_offset_y], text_color, true);
 
-            if cfg.draw_sprites && alpha >= 0.15 {
-                draw.item_stack(&entry.stack, [icon_x, y + icon_offset_y], icon_size);
+            if cfg.draw_sprites {
+                match &entry.kind {
+                    EntryKind::Item { stack, .. } if alpha >= 0.15 => {
+                        draw.item_stack(stack, [icon_x, y + icon_offset_y], icon_size);
+                    }
+                    EntryKind::Xp => {
+                        draw_xp_orb(draw, icon_x, y + icon_offset_y, icon_size, alpha);
+                    }
+                    _ => {}
+                }
             }
         }
     }

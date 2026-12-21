@@ -48,7 +48,8 @@ pub const DEFAULT_COLOR_PALETTE: [u32; 7] = [
 ];
 
 /// Optional compiled-in fallback blacklist for item IDs.
-/// Manage items dynamically in-game with `/pickupnotifier` (alias: `/pun`).
+/// Persistent custom blacklist entries are managed in-game via `/pickupnotifier` (`/pun`)
+/// and saved to `horizon-mod-data/pickup_notifier/blacklist.txt`.
 pub const DEFAULT_BLACKLIST: &[&str] = &[
     // "minecraft:poisonous_potato",
 ];
@@ -61,10 +62,11 @@ pub struct Config {
     pub offset_y: f32,
     pub scale: f32,
     pub max_entries: usize,
-    // Content & Styling
-    pub draw_sprites: bool,
+    // Background
     pub draw_background: bool,
     pub background_opacity: f32,
+    // Content & Styling
+    pub draw_sprites: bool,
     pub default_color: u32,
     pub ignore_rarity: bool,
     pub show_experience: bool,
@@ -83,9 +85,9 @@ impl Default for Config {
             offset_y: 0.0,
             scale: 1.0,
             max_entries: 12,
-            draw_sprites: true,
             draw_background: false,
             background_opacity: 0.5,
+            draw_sprites: true,
             default_color: DEFAULT_COLOR_PALETTE[0],
             ignore_rarity: false,
             show_experience: true,
@@ -111,12 +113,12 @@ impl Config {
             offset_y: host.setting_f64("offset_y").unwrap_or(0.0) as f32,
             scale: host.setting_f64("scale").unwrap_or(1.0).clamp(0.5, 2.0) as f32,
             max_entries: host.setting_f64("max_entries").unwrap_or(12.0).clamp(1.0, 25.0) as usize,
-            draw_sprites: host.setting_bool("draw_sprites").unwrap_or(true),
             draw_background: host.setting_bool("draw_background").unwrap_or(false),
             background_opacity: host
                 .setting_f64("background_opacity")
                 .unwrap_or(0.5)
                 .clamp(0.0, 1.0) as f32,
+            draw_sprites: host.setting_bool("draw_sprites").unwrap_or(true),
             default_color: DEFAULT_COLOR_PALETTE[color_idx],
             ignore_rarity: host.setting_bool("ignore_rarity").unwrap_or(false),
             show_experience: host.setting_bool("show_experience").unwrap_or(true),
@@ -130,7 +132,7 @@ impl Config {
         }
     }
 
-    pub fn is_blacklisted(&self, item_id: &str) -> bool {
+    pub fn is_default_blacklisted(&self, item_id: &str) -> bool {
         self.blacklisted_items.iter().any(|b| b == item_id)
     }
 
