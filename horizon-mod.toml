@@ -1,8 +1,8 @@
 id = "pickup_notifier"
 name = "Pick Up Notifier"
-version = "1.0.0"
+version = "1.1.0"
 description = "Shows picked-up items and counts cleanly in the corner."
-authors = ["YourName"]
+authors = ["ExwrLOL"]
 license = "MIT"
 api = "0.2"
 side = "client"
