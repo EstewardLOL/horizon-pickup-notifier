@@ -12,15 +12,18 @@ use mod_api::{
     Identifier, RegisterConfigsEvent, RenderGuiPostEvent,
 };
 
-use crate::config::Config;
+use crate::config::{CONFIG_FILE_NAME, Config};
 use crate::tracker::{ItemRarity, NotificationEntry, PickupEvent, PickupKind, PickupTracker, argb};
 
-const MOD_ID: &str = "pick_up_notifier";
+/// Must match `id` in `horizon-mod.toml`.
+const MOD_ID: &str = "pickup_notifier";
 
 #[derive(Default)]
 struct ModState {
     config: Config,
     tracker: PickupTracker,
+    logged_first_render: bool,
+    logged_first_draw: bool,
 }
 
 #[derive(Default)]
@@ -37,10 +40,76 @@ impl PickUpNotifier {
         for warning in &parsed.warnings {
             eprintln!("[{MOD_ID}] config warning: {warning}");
         }
+        let cfg = parsed.config.clone();
         if let Ok(mut state) = self.state.lock() {
             state.config = parsed.config;
         }
+        eprintln!(
+            "[{MOD_ID}] config loaded: file={} anchor={} max={} scale={:.2} items={} xp={} arrows={}",
+            file.file,
+            cfg.anchor.as_str(),
+            cfg.max_entries,
+            cfg.scale,
+            cfg.show_items,
+            cfg.show_xp,
+            cfg.show_arrows
+        );
     }
+
+    fn record_pickup(&self, pickup: PickupEvent, source: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            let config = state.config.clone();
+            let recorded = state.tracker.record(pickup.clone(), &config);
+            eprintln!(
+                "[{MOD_ID}] pickup detected ({source}): {} x{} -> recorded={recorded} active={}",
+                pickup.kind.display_name(),
+                pickup.count,
+                state.tracker.len()
+            );
+        }
+    }
+}
+
+fn item_pickup_from_entity(
+    host: &mut dyn ClientHost,
+    event: &ClientTakeItemEntityEvent,
+) -> (Option<PickupEvent>, &'static str) {
+    if let Some(item_entity) = host.item_entity(event.collected) {
+        if let Some(stack) = item_entity.stack(host) {
+            let item_id = stack.item().id(host);
+            let count = if event.amount > 0 {
+                event.amount.unsigned_abs()
+            } else {
+                stack.count().max(1)
+            };
+            return (
+                Some(PickupEvent::new(
+                    PickupKind::item(&item_id, None, ItemRarity::Common),
+                    count,
+                )),
+                "item_stack",
+            );
+        }
+        let fallback_name = event.collected.name(host);
+        let count = event.amount.max(1).unsigned_abs();
+        return (
+            Some(PickupEvent::new(
+                PickupKind::item("minecraft:item", fallback_name.as_deref(), ItemRarity::Common),
+                count,
+            )),
+            "item_entity_no_stack",
+        );
+    }
+
+    let fallback_name = event.collected.name(host);
+    let count = event.amount.max(1).unsigned_abs();
+    (
+        Some(PickupEvent::new(
+            PickupKind::item("minecraft:item", fallback_name.as_deref(), ItemRarity::Common),
+            count,
+        )),
+        "item_name_fallback",
+    )
 }
 
 #[mod_api::horizon_mod]
@@ -51,6 +120,9 @@ impl Hooks for PickUpNotifier {
             ConfigKind::Client,
             &Config::default_toml(),
         ));
+        eprintln!(
+            "[{MOD_ID}] init: registered client config `{CONFIG_FILE_NAME}` (hooks: client_take_item_entity, client_tick_post, render_gui_post)"
+        );
     }
 
     fn config_loading(&self, _host: HostSide<'_>, event: &mut ConfigLoadingEvent<'_>) {
@@ -67,42 +139,47 @@ impl Hooks for PickUpNotifier {
         event: &mut ClientTakeItemEntityEvent,
     ) {
         let Some(entity_type) = event.collected.kind(host) else {
+            let (maybe_pickup, source) = item_pickup_from_entity(host, event);
+            if let Some(pickup) = maybe_pickup {
+                self.record_pickup(pickup, source);
+            } else {
+                eprintln!(
+                    "[{MOD_ID}] client_take_item_entity skipped: kind=None amount={}",
+                    event.amount
+                );
+            }
             return;
         };
+
         let type_id = entity_type.id(host);
-        let pickup = match type_id.as_str() {
-            "minecraft:item" => {
-                let Some(item_entity) = host.item_entity(event.collected) else {
-                    return;
-                };
-                let Some(stack) = item_entity.stack(host) else {
-                    return;
-                };
-                let item_id = stack.item().id(host);
-                let count = if event.amount > 0 {
-                    event.amount.unsigned_abs()
-                } else {
-                    stack.count()
-                };
-                PickupEvent::new(
-                    PickupKind::item(&item_id, None, ItemRarity::Common),
-                    count,
+        let type_path = type_id
+            .split_once(':')
+            .map_or(type_id.as_str(), |(_, path)| path);
+
+        let (maybe_pickup, source) = match type_path {
+            "item" => item_pickup_from_entity(host, event),
+            "experience_orb" => {
+                let amount = event.amount.max(1).unsigned_abs();
+                (Some(PickupEvent::new(PickupKind::Xp, amount)), "xp_orb")
+            }
+            "arrow" | "spectral_arrow" | "trident" => {
+                let count = event.amount.max(1).unsigned_abs();
+                (
+                    Some(PickupEvent::new(PickupKind::arrow(&type_id, None), count)),
+                    "arrow",
                 )
             }
-            "minecraft:experience_orb" => {
-                let amount = event.amount.max(1).unsigned_abs();
-                PickupEvent::new(PickupKind::Xp, amount)
+            _ => {
+                eprintln!(
+                    "[{MOD_ID}] client_take_item_entity ignored entity type `{type_id}` amount={}",
+                    event.amount
+                );
+                return;
             }
-            "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident" => {
-                let count = event.amount.max(1).unsigned_abs();
-                PickupEvent::new(PickupKind::arrow(&type_id, None), count)
-            }
-            _ => return,
         };
 
-        if let Ok(mut state) = self.state.lock() {
-            let config = state.config.clone();
-            state.tracker.record(pickup, &config);
+        if let Some(pickup) = maybe_pickup {
+            self.record_pickup(pickup, source);
         }
     }
 
@@ -123,21 +200,50 @@ impl Hooks for PickUpNotifier {
     }
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
-        let (config, entries): (Config, Vec<NotificationEntry>) = {
-            let Ok(state) = self.state.lock() else {
+        let (config, entries, should_log_render, should_log_draw): (
+            Config,
+            Vec<NotificationEntry>,
+            bool,
+            bool,
+        ) = {
+            let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            let ordered = state
+            let log_render = !state.logged_first_render;
+            if log_render {
+                state.logged_first_render = true;
+            }
+            let ordered: Vec<NotificationEntry> = state
                 .tracker
                 .visible_entries(state.config.anchor)
                 .into_iter()
                 .cloned()
                 .collect();
-            (state.config.clone(), ordered)
+            let log_draw = !ordered.is_empty() && !state.logged_first_draw;
+            if log_draw {
+                state.logged_first_draw = true;
+            }
+            (state.config.clone(), ordered, log_render, log_draw)
         };
+
+        let [gui_w, gui_h] = event.draw.size();
+        if should_log_render {
+            eprintln!(
+                "[{MOD_ID}] render_gui_post active: gui={gui_w:.0}x{gui_h:.0} anchor={}",
+                config.anchor.as_str()
+            );
+        }
 
         if entries.is_empty() {
             return;
+        }
+
+        if should_log_draw {
+            eprintln!(
+                "[{MOD_ID}] drawing {} notification(s) at gui={gui_w:.0}x{gui_h:.0} anchor={}",
+                entries.len(),
+                config.anchor.as_str()
+            );
         }
 
         draw_notifications(host, event.draw, &config, &entries);
@@ -151,6 +257,10 @@ fn draw_notifications(
     entries: &[NotificationEntry],
 ) {
     let [gui_w, gui_h] = draw.size();
+    if !gui_w.is_finite() || !gui_h.is_finite() || gui_w <= 0.0 || gui_h <= 0.0 {
+        return;
+    }
+
     let scale = config.scale;
     let pad_x = 5.0 * scale;
     let pad_y = 3.0 * scale;
@@ -163,11 +273,12 @@ fn draw_notifications(
 
     let count = entries.len() as f32;
     let total_h = count * row_h + (count - 1.0).max(0.0) * row_gap;
-    let mut y = if config.anchor.is_bottom() {
+    let start_y = if config.anchor.is_bottom() {
         gui_h - config.offset_y as f32 - total_h
     } else {
         config.offset_y as f32
     };
+    let mut y = start_y.clamp(0.0, (gui_h - total_h).max(0.0));
 
     for entry in entries {
         let alpha = entry.alpha();
@@ -184,11 +295,12 @@ fn draw_notifications(
             text_w
         };
         let box_w = accent_w + pad_x + content_w + pad_x;
-        let x = if config.anchor.is_right() {
+        let raw_x = if config.anchor.is_right() {
             gui_w - config.offset_x as f32 - box_w
         } else {
             config.offset_x as f32
         };
+        let x = raw_x.clamp(0.0, (gui_w - box_w).max(0.0));
 
         let accent_rgb = entry.kind.text_color_rgb();
         if config.show_background {

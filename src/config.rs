@@ -4,7 +4,8 @@
 //! stay minimal, deterministic, and independent of third-party lockfile drift.
 
 /// Default config filename inside Horizon's `config/` directory.
-pub const CONFIG_FILE_NAME: &str = "pick_up_notifier.toml";
+/// Matches Horizon's `<mod_id>-<kind>.toml` convention for `ConfigKind::Client`.
+pub const CONFIG_FILE_NAME: &str = "pickup_notifier-client.toml";
 
 /// Minimum allowed HUD scale multiplier.
 pub const MIN_SCALE: f32 = 0.5;
