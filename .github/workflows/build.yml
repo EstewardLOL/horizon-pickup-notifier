@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       probe_only:
-        description: "Inspect the pinned Horizon SDK hooks/APIs and print them to the log"
+        description: "Inspect the pinned Horizon SDK hooks/APIs and save probe.txt"
         required: false
         type: boolean
         default: false
@@ -57,24 +57,11 @@ jobs:
 
           if [[ "${{ inputs.probe_only }}" == "true" ]] || [[ ! -f src/lib.rs ]]; then
             echo "run_probe=true" >> "$GITHUB_OUTPUT"
-            echo "Mode: SDK probe (will inspect Dec 20 SDK and print APIs)"
+            echo "Mode: SDK probe (will inspect Dec 20 SDK and save probe.txt)"
           else
             echo "run_probe=false" >> "$GITHUB_OUTPUT"
             echo "Mode: full check/test/clippy/WASM build"
           fi
-
-      - name: Verify Dec 20 SDK release on GitHub
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDK_TAG="sdk-${HORIZON_REV}"
-          echo "=== SDK RELEASE: ${SDK_TAG} ==="
-          gh release view "$SDK_TAG" \
-            --repo horizon-rust/horizon \
-            --json tagName,name,publishedAt,targetCommitish,assets \
-            || echo "Warning: could not query release ${SDK_TAG}"
 
       - name: Install Rust toolchain and WASM target
         uses: dtolnay/rust-toolchain@stable
@@ -118,90 +105,185 @@ jobs:
           path: .horizon/sdk
           key: horizon-sdk-${{ runner.os }}-${{ env.HORIZON_REV }}
 
-      - name: Probe Dec 20 Horizon SDK APIs & hooks
+      - name: Probe Dec 20 Horizon SDK APIs, calls.json & manifest rules
         if: steps.mode.outputs.run_probe == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -uo pipefail
           OUT="probe.txt"
           : > "$OUT"
+          WORK="$RUNNER_TEMP/dec20-probe"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          SDK_TAG="sdk-${HORIZON_REV}"
 
           log_section() {
-            echo "" | tee -a "$OUT"
-            echo "========================================" | tee -a "$OUT"
-            echo "$1" | tee -a "$OUT"
-            echo "========================================" | tee -a "$OUT"
+            {
+              echo ""
+              echo "========================================"
+              echo "$1"
+              echo "========================================"
+            } >> "$OUT"
+            echo ">>> $1"
           }
 
-          log_section "1. TOOLCHAIN & cargo-horizon-mod --help"
-          rustc --version 2>&1 | tee -a "$OUT"
-          cargo --version 2>&1 | tee -a "$OUT"
-          cargo horizon-mod --version 2>&1 | tee -a "$OUT" || true
-          cargo horizon-mod --help 2>&1 | tee -a "$OUT" || true
-          cargo horizon-mod hooks --help 2>&1 | tee -a "$OUT" || true
+          log_section "1. DOWNLOAD api-source.tar.xz, calls.json, sdk.json FROM ${SDK_TAG}"
+          gh release download "$SDK_TAG" \
+            --repo horizon-rust/horizon \
+            --pattern "api-source.tar.xz" \
+            --pattern "calls.json" \
+            --pattern "sdk.json" \
+            --dir "$WORK" >> "$OUT" 2>&1
+          ls -lh "$WORK" >> "$OUT" 2>&1
+          mkdir -p "$WORK/api"
+          tar -xf "$WORK/api-source.tar.xz" -C "$WORK/api" >> "$OUT" 2>&1
 
-          log_section "2. FETCH .horizon/sdk/ FOR ${HORIZON_REV}"
-          if [[ ! -d .horizon/sdk/api ]]; then
-            PROBE_DIR="$RUNNER_TEMP/horizon-probe"
-            rm -rf "$PROBE_DIR"
-            mkdir -p "$PROBE_DIR/src"
-            cp horizon-mod.toml "$PROBE_DIR/horizon-mod.toml"
-            cp Cargo.toml "$PROBE_DIR/Cargo.toml"
-            printf '// temporary probe stub\n' > "$PROBE_DIR/src/lib.rs"
-            (cd "$PROBE_DIR" && cargo horizon-mod check 2>&1) | tee -a "$OUT" || true
-            if [[ -d "$PROBE_DIR/.horizon/sdk" ]]; then
-              mkdir -p .horizon
-              rm -rf .horizon/sdk
-              cp -a "$PROBE_DIR/.horizon/sdk" .horizon/sdk
-              echo "Copied fetched SDK into .horizon/sdk/" | tee -a "$OUT"
+          log_section "2. sdk.json SUMMARY"
+          python3 - "$WORK/sdk.json" >> "$OUT" 2>&1 <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          print("Top-level keys:", list(data.keys()))
+          for k, v in data.items():
+              if isinstance(v, (str, int, float, bool)) or v is None:
+                  print(f"  {k}: {v}")
+              elif isinstance(v, list):
+                  print(f"  {k}: list[{len(v)}]")
+              elif isinstance(v, dict):
+                  keys = list(v.keys())
+                  print(f"  {k}: dict[{len(keys)}] sample_keys={keys[:15]}")
+          PY
+
+          log_section "3. api-source.tar.xz FILE TREE"
+          find "$WORK/api" -maxdepth 6 -not -path '*/target/*' | sort >> "$OUT" 2>&1
+
+          log_section "4. cargo-horizon-mod MANIFEST & WASM BUILD RULES (from horizon-rust/horizon @ ${HORIZON_REV})"
+          python3 - "$HORIZON_REV" >> "$OUT" 2>&1 <<'PY'
+          import base64, json, os, sys, urllib.request
+
+          rev = sys.argv[1]
+          token = os.environ.get("GH_TOKEN", "")
+          headers = {"Accept": "application/vnd.github+json", "User-Agent": "horizon-probe"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def gh_json(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+
+          # List files in crates/cargo-horizon-mod and any mod template folders
+          tree = gh_json(f"https://api.github.com/repos/horizon-rust/horizon/git/trees/{rev}?recursive=1")
+          paths = [t["path"] for t in tree.get("tree", []) if t["type"] == "blob"]
+          relevant = [
+              p for p in paths
+              if p.startswith("crates/cargo-horizon-mod/")
+              or "wasm" in p.lower() and "mod" in p.lower()
+              or p.startswith("crates/horizon-mod-manifest/")
+              or p.startswith("crates/horizon-mod-vocab/src/hooks/")
+              or "template" in p.lower() and "mod" in p.lower()
+          ]
+          print("Relevant paths:")
+          for p in sorted(relevant)[:120]:
+              print(" ", p)
+
+          def fetch_file(path):
+              try:
+                  obj = gh_json(f"https://api.github.com/repos/horizon-rust/horizon/contents/{path}?ref={rev}")
+                  text = base64.b64decode(obj["content"]).decode("utf-8", errors="replace")
+                  print(f"\n--- FILE: {path} ---")
+                  print(text)
+              except Exception as e:
+                  print(f"\n--- FILE: {path} (failed: {e}) ---")
+
+          # Fetch key manifest / wasm / build files
+          for p in sorted(paths):
+              if p in (
+                  "crates/cargo-horizon-mod/src/main.rs",
+                  "crates/cargo-horizon-mod/src/wasm.rs",
+                  "crates/cargo-horizon-mod/src/check.rs",
+                  "crates/cargo-horizon-mod/src/build.rs",
+              ) or (p.startswith("crates/horizon-mod-manifest/src/") and p.endswith(".rs")):
+                  fetch_file(p)
+          PY
+
+          log_section "5. cargo-horizon-mod SOURCE SEARCH FOR 'inconsistent code declaration' & wasm"
+          grep -rnE 'inconsistent code declaration|build --wasm|\[wasm\]|\[native\]|mod\.wasm|capabilities' \
+            "$WORK/api" >> "$OUT" 2>&1 || true
+
+          log_section "6. calls.json STRUCTURE & RELEVANT ENTRIES (pickup, item, inv, xp, arrow, hud, draw, text, render, tick, frame, config, storage)"
+          python3 - "$WORK/calls.json" >> "$OUT" 2>&1 <<'PY'
+          import json, re, sys
+          data = json.load(open(sys.argv[1]))
+          print("calls.json type:", type(data).__name__)
+          if isinstance(data, dict):
+              print("Top-level keys:", list(data.keys()))
+              for k, v in data.items():
+                  if isinstance(v, list):
+                      print(f"  {k}: list[{len(v)}]")
+                      if v:
+                          print(f"    sample[0]: {json.dumps(v[0])[:300]}")
+                  elif isinstance(v, dict):
+                      print(f"  {k}: dict[{len(v)}] sample_keys={list(v.keys())[:10]}")
+          elif isinstance(data, list):
+              print(f"len={len(data)}")
+              if data:
+                  print("sample[0]:", json.dumps(data[0])[:400])
+
+          pat = re.compile(
+              r'pickup|pick_up|collect|take_item|item_entity|inventory|slot|stack|'
+              r'xp|experience|orb|arrow|projectile|rarity|'
+              r'hud|overlay|draw|render|rect|quad|sprite|icon|text|font|width|height|screen|window|gui|scale|alpha|'
+              r'tick|frame|client|config|setting|storage|data_dir|file|save|load|log|chat|message|toast|notify',
+              re.I
+          )
+
+          def iter_entries(obj, prefix=""):
+              if isinstance(obj, list):
+                  for item in obj:
+                      yield prefix, item
+              elif isinstance(obj, dict):
+                  for k, v in obj.items():
+                      if isinstance(v, (list, dict)) and k in ("calls", "hooks", "host", "methods", "functions", "events", "client", "server", "shared", "exports", "imports"):
+                          yield from iter_entries(v, f"{prefix}.{k}" if prefix else k)
+                      else:
+                          yield prefix, {k: v}
+
+          hits = []
+          for sec, item in iter_entries(data):
+              s = json.dumps(item)
+              if pat.search(s):
+                  hits.append((sec, s))
+          print(f"\nTotal matching entries: {len(hits)}")
+          for sec, s in hits[:450]:
+              print(f"[{sec}] {s[:320]}")
+          PY
+
+          log_section "7. FULL SOURCE OF horizon-mod-api & horizon-mod-macro (core files)"
+          for f in $(find "$WORK/api" -type f -name '*.rs' | sort); do
+            size=$(wc -c < "$f")
+            echo "--- FILE: ${f#$WORK/api/} (${size} bytes) ---" >> "$OUT"
+            if [[ "$size" -le 45000 ]]; then
+              cat "$f" >> "$OUT"
             else
-              echo "cargo horizon-mod check did not populate .horizon/sdk/; checking release assets." | tee -a "$OUT"
+              echo "[LARGE FILE: printing pub items + matching lines only]" >> "$OUT"
+              grep -nE '^\s*(pub(\([^)]*\))?\s+(fn|trait|struct|enum|type|mod|const)|#\[)' "$f" | head -n 250 >> "$OUT" || true
             fi
-          else
-            echo ".horizon/sdk/api already present (from cache)." | tee -a "$OUT"
-          fi
+            echo "" >> "$OUT"
+          done
 
-          log_section "3. SDK DIRECTORY TREE (depth 4)"
-          if [[ -d .horizon/sdk ]]; then
-            find .horizon/sdk -maxdepth 4 -not -path '*/target/*' | sort | tee -a "$OUT"
-          else
-            echo "NO .horizon/sdk directory found!" | tee -a "$OUT"
-          fi
+          log_section "8. cargo horizon-mod hooks QUERIES"
+          for q in pickup item inventory hud render draw text rect tick frame xp arrow experience config storage toast notify; do
+            echo "--- hooks $q --all ---" >> "$OUT"
+            cargo horizon-mod hooks "$q" --all >> "$OUT" 2>&1 || true
+          done
 
-          log_section "4. cargo horizon-mod hooks --all"
-          cargo horizon-mod hooks --all 2>&1 | tee -a "$OUT" || cargo horizon-mod hooks 2>&1 | tee -a "$OUT" || true
-
-          log_section "5. HORIZON-MOD-API CRATES & SOURCE FILES"
-          if [[ -d .horizon/sdk ]]; then
-            find .horizon/sdk -maxdepth 7 -name '*.rs' | sort | tee -a "$OUT"
-          fi
-
-          log_section "6. GREP: PICKUP / INVENTORY / XP / ARROW / HUD / TICK / FRAME / RENDER"
-          if [[ -d .horizon/sdk ]]; then
-            grep -rnEi 'pickup|pick_up|collect|take_item|inventory|hud|client_tick|tick|frame|render|draw|xp|experience|orb|arrow|rarity|item_stack|ItemStack' \
-              .horizon/sdk/api 2>&1 | head -n 500 | tee -a "$OUT" || true
-          fi
-
-          log_section "7. GREP: CONFIG / SETTINGS / STORAGE / FILE / CLIPBOARD / MANIFEST"
-          if [[ -d .horizon/sdk ]]; then
-            grep -rnEi 'config|setting|storage|save|load|clipboard_text|ClientHost|HorizonMod|horizon_mod|capabilities|native_corner_shown|corner|alpha|fade' \
-              .horizon/sdk/api 2>&1 | head -n 400 | tee -a "$OUT" || true
-          fi
-
-          log_section "8. PUBLIC SIGNATURES IN horizon-mod-api/src"
-          API_SRC=".horizon/sdk/api/crates/horizon-mod-api/src"
-          if [[ -d "$API_SRC" ]]; then
-            grep -rnE '^\s*pub\s+(fn|trait|struct|enum|type|mod)\b' "$API_SRC" 2>&1 | head -n 400 | tee -a "$OUT" || true
-          fi
-
-          log_section "9. SDK TEMPLATE / DOC / MANIFEST FILES"
-          if [[ -d .horizon/sdk ]]; then
-            find .horizon/sdk -maxdepth 5 \( -name 'horizon-mod.toml' -o -name 'Cargo.toml' -o -name 'sdk.json' -o -name '*.md' \) | sort | tee -a "$OUT"
-            for f in $(find .horizon/sdk -maxdepth 5 -name 'horizon-mod.toml' | sort | head -n 5); do
-              echo "--- $f ---" | tee -a "$OUT"
-              cat "$f" | tee -a "$OUT"
-            done
-          fi
+          echo "=== PROBE COMPLETE ==="
+          wc -l "$OUT"
+          ls -lh "$OUT"
+          echo "=== FIRST 120 LINES OF probe.txt ==="
+          head -n 120 "$OUT"
 
       - name: Upload Dec 20 SDK probe output
         if: steps.mode.outputs.run_probe == 'true'
