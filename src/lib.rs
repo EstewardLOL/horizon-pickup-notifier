@@ -49,7 +49,7 @@ impl Hooks for PickUpNotifier {
         event.configs.push(mod_api::Config::new(
             MOD_ID,
             ConfigKind::Client,
-            Config::default_toml(),
+            &Config::default_toml(),
         ));
     }
 
