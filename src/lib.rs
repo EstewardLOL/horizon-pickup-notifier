@@ -3,7 +3,7 @@ mod config;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use config::Config;
+use config::{COLOR_LABELS, CORNER_LABELS, Config};
 use mod_api::{
     self, ClientHost, ClientTickPostEvent, Command, CommandEvent, ComponentId, EquipmentSlot,
     Flow, GuiLayerPostEvent, Hooks, Host, ItemResource, ItemStack, RegisterClientCommandsEvent,
@@ -11,12 +11,28 @@ use mod_api::{
 };
 
 const ID: &str = "pickup_notifier";
-const COMMANDS: [&str; 2] = ["pickupnotifier", "pun"];
+const COMMAND_ROOTS: [&str; 2] = ["pickupnotifier", "pun"];
+const COMMAND_USAGES: [&str; 12] = [
+    "pickupnotifier",
+    "pickupnotifier blacklist",
+    "pickupnotifier blacklist add <item:text>",
+    "pickupnotifier blacklist remove <item:text>",
+    "pickupnotifier blacklist list",
+    "pickupnotifier blacklist clear",
+    "pun",
+    "pun blacklist",
+    "pun blacklist add <item:text>",
+    "pun blacklist remove <item:text>",
+    "pun blacklist list",
+    "pun blacklist clear",
+];
+
 const BASE_MARGIN: f32 = 6.0;
 const BASE_ICON_SIZE: f32 = 12.0;
 const BASE_ROW_H: f32 = 13.0;
 const BASE_ROW_GAP: f32 = 2.0;
 const BASE_ICON_GAP: f32 = 4.0;
+const BASE_BG_PAD_X: f32 = 3.0;
 const FADE_TICKS: u64 = 16; // Smooth 0.8s fade-out
 
 const COLOR_UNCOMMON_RARE: u32 = 0xFF55_FFFF; // Aqua / Cyan
@@ -80,7 +96,9 @@ struct PickupNotifier {
 
 fn own_command(command: &str) -> Option<&'static str> {
     let name = command.split_whitespace().next()?;
-    COMMANDS.into_iter().find(|c| c.eq_ignore_ascii_case(name))
+    COMMAND_ROOTS
+        .into_iter()
+        .find(|c| c.eq_ignore_ascii_case(name))
 }
 
 fn normalize_item_id(raw: &str) -> Option<String> {
@@ -93,46 +111,6 @@ fn normalize_item_id(raw: &str) -> Option<String> {
     } else {
         Some(format!("minecraft:{trimmed}"))
     }
-}
-
-fn active_toggle_blacklist(cfg: &Config) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if cfg.bl_cobblestone {
-        out.push("minecraft:cobblestone");
-        out.push("minecraft:cobbled_deepslate");
-    }
-    if cfg.bl_dirt {
-        out.push("minecraft:dirt");
-    }
-    if cfg.bl_stones {
-        out.push("minecraft:granite");
-        out.push("minecraft:diorite");
-        out.push("minecraft:andesite");
-    }
-    if cfg.bl_gravel_sand {
-        out.push("minecraft:gravel");
-        out.push("minecraft:sand");
-        out.push("minecraft:red_sand");
-    }
-    if cfg.bl_netherrack {
-        out.push("minecraft:netherrack");
-    }
-    if cfg.bl_rotten_flesh {
-        out.push("minecraft:rotten_flesh");
-    }
-    if cfg.bl_spider_eye {
-        out.push("minecraft:spider_eye");
-    }
-    if cfg.bl_bone {
-        out.push("minecraft:bone");
-    }
-    if cfg.bl_string {
-        out.push("minecraft:string");
-    }
-    if cfg.bl_wheat_seeds {
-        out.push("minecraft:wheat_seeds");
-    }
-    out
 }
 
 fn is_arrow(item_id: &str) -> bool {
@@ -232,16 +210,26 @@ fn detect_rarity(host: &dyn Host, stack: &ItemStack, item_id: &str) -> Rarity {
     rarity
 }
 
+/// Counts main inventory, offhand, AND all 4 equipped armor slots so equipping,
+/// unequipping, or swapping armor/elytra has net delta 0 (no fake pickups).
 fn gather_inventory(
     host: &dyn ClientHost,
 ) -> Option<HashMap<(String, String), (u32, String, ItemStack, Rarity)>> {
     let player = host.local_player()?;
     let world: &dyn Host = host;
     let mut stacks = player.inventory(world)?;
-    if let Some(living) = host.living(player.entity())
-        && let Some(off) = living.equipment(world, EquipmentSlot::OffHand)
-    {
-        stacks.push(off);
+    if let Some(living) = host.living(player.entity()) {
+        for slot in [
+            EquipmentSlot::OffHand,
+            EquipmentSlot::Feet,
+            EquipmentSlot::Legs,
+            EquipmentSlot::Chest,
+            EquipmentSlot::Head,
+        ] {
+            if let Some(eq) = living.equipment(world, slot) {
+                stacks.push(eq);
+            }
+        }
     }
 
     let mut map: HashMap<(String, String), (u32, String, ItemStack, Rarity)> = HashMap::new();
@@ -281,51 +269,30 @@ impl Hooks for PickupNotifier {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         let specs = [
             // Display & Position
-            SettingSpec::range(
-                "screen_corner",
-                "Corner (0=TL 1=TR 2=BL 3=BR)",
-                0.0,
-                3.0,
-                1.0,
-                3.0,
-            ),
+            SettingSpec::choice("screen_corner", "Position", CORNER_LABELS, 3),
             SettingSpec::range("offset_x", "Horizontal Offset (X)", -300.0, 300.0, 1.0, 0.0),
             SettingSpec::range("offset_y", "Vertical Offset (Y)", -300.0, 300.0, 1.0, 0.0),
             SettingSpec::range("scale", "Scale (Icons & Spacing)", 0.5, 2.0, 0.1, 1.0),
             SettingSpec::range("max_entries", "Max Visible Rows", 1.0, 25.0, 1.0, 12.0),
+            // Background
+            SettingSpec::toggle("draw_background", "Background Box", false),
+            SettingSpec::range("background_opacity", "Background Opacity", 0.0, 1.0, 0.05, 0.5),
             // Content & Styling
             SettingSpec::toggle("draw_sprites", "Show Item Icons", true),
-            SettingSpec::range(
-                "default_color",
-                "Default Color (0=White 1=Aqua 2=Gray 3=Green 4=Yellow 5=Gold 6=Purple)",
-                0.0,
-                6.0,
-                1.0,
-                0.0,
-            ),
+            SettingSpec::choice("default_color", "Text Color", COLOR_LABELS, 0),
             SettingSpec::toggle("ignore_rarity", "Ignore Item Rarity Colors", false),
             SettingSpec::toggle("show_experience", "Show Experience (Config Ready)", true),
             SettingSpec::toggle("show_arrows", "Show Recovered Arrows", true),
             SettingSpec::toggle("combine_entries", "Combine Repeated Pickups", true),
             SettingSpec::range("display_duration", "Display Duration (Seconds)", 1.0, 15.0, 0.5, 5.0),
-            // In-Game Blacklist Toggles (persisted automatically by Horizon)
-            SettingSpec::toggle("bl_cobblestone", "Blacklist: Cobblestone / Cobbled Deepslate", false),
-            SettingSpec::toggle("bl_dirt", "Blacklist: Dirt", false),
-            SettingSpec::toggle("bl_stones", "Blacklist: Granite / Diorite / Andesite", false),
-            SettingSpec::toggle("bl_gravel_sand", "Blacklist: Gravel / Sand", false),
-            SettingSpec::toggle("bl_netherrack", "Blacklist: Netherrack", false),
-            SettingSpec::toggle("bl_rotten_flesh", "Blacklist: Rotten Flesh", false),
-            SettingSpec::toggle("bl_spider_eye", "Blacklist: Spider Eye", false),
-            SettingSpec::toggle("bl_bone", "Blacklist: Bone", false),
-            SettingSpec::toggle("bl_string", "Blacklist: String", false),
-            SettingSpec::toggle("bl_wheat_seeds", "Blacklist: Wheat Seeds", false),
         ];
         for spec in specs {
             let _ = r.register_setting(spec);
         }
     }
 
-    /// Registers `/pickupnotifier` and `/pun` for chat tab-completion.
+    /// Registers full subcommand trees for `/pickupnotifier` and `/pun` so Brigadier
+    /// validates subcommands cleanly without red `Incorrect argument` errors.
     fn register_client_commands(
         &self,
         _: &mut dyn ClientHost,
@@ -333,7 +300,7 @@ impl Hooks for PickupNotifier {
     ) {
         event
             .commands
-            .extend(COMMANDS.into_iter().map(Command::new));
+            .extend(COMMAND_USAGES.into_iter().map(Command::new));
     }
 
     /// Handles `/pickupnotifier` (and `/pun`) `blacklist <add|remove|list|clear> [item_id]`.
@@ -378,14 +345,14 @@ impl Hooks for PickupNotifier {
                         if removed {
                             if cfg.is_blacklisted(&id) {
                                 format!(
-                                    "Removed from command blacklist: {id} (still hidden by mod toggle or DEFAULT_BLACKLIST)"
+                                    "Removed from command blacklist: {id} (still in DEFAULT_BLACKLIST)"
                                 )
                             } else {
                                 format!("Removed: {id}")
                             }
                         } else if cfg.is_blacklisted(&id) {
                             format!(
-                                "{id} is blacklisted via Options > Mods toggle or DEFAULT_BLACKLIST, not the command list."
+                                "{id} is in DEFAULT_BLACKLIST (src/config.rs), not the command list."
                             )
                         } else {
                             format!("Item not found in blacklist: {id}")
@@ -405,12 +372,6 @@ impl Hooks for PickupNotifier {
                 for item in &cfg.blacklisted_items {
                     if !all.contains(item) {
                         all.push(item.clone());
-                    }
-                }
-                for item in active_toggle_blacklist(&cfg) {
-                    let s = item.to_owned();
-                    if !all.contains(&s) {
-                        all.push(s);
                     }
                 }
                 for item in &custom {
@@ -550,8 +511,8 @@ impl Hooks for PickupNotifier {
         }
     }
 
-    /// Drawn on `minecraft:hotbar` so it hides on F1 and renders cleanly *behind*
-    /// open inventories, chat, pause menus, and other full screens.
+    /// Drawn on `minecraft:hotbar` without gating on `host.playing()`:
+    /// stays visible behind Chat, Pause Menu, and Inventory, and hides on F1.
     fn gui_layer_post(&self, host: &dyn ClientHost, event: &mut GuiLayerPostEvent<'_>) {
         if event.layer != "minecraft:hotbar" || !host.on(ID) || host.local_player().is_none() {
             return;
@@ -582,6 +543,7 @@ impl Hooks for PickupNotifier {
         } else {
             0.0
         };
+        let pad_x = (BASE_BG_PAD_X * scale).round();
         let row_h = (BASE_ROW_H * scale).round().max(10.0);
         let row_gap = (BASE_ROW_GAP * scale).round().max(1.0);
         let step_y = row_h + row_gap;
@@ -621,14 +583,23 @@ impl Hooks for PickupNotifier {
             let text_w = draw.text_width(&label);
             let text_color = with_alpha(alpha, entry.rarity.color(cfg.default_color, cfg.ignore_rarity));
 
-            let (text_x, icon_x) = if is_left {
+            let (text_x, icon_x, bg_x, bg_w) = if is_left {
                 let edge_x = margin + cfg.offset_x;
-                (edge_x + icon_size + icon_gap, edge_x)
+                let tx = edge_x + icon_size + icon_gap;
+                let w = icon_size + icon_gap + text_w + pad_x * 2.0;
+                (tx, edge_x, edge_x - pad_x, w)
             } else {
                 let edge_x = size[0] - margin - cfg.offset_x;
                 let ix = edge_x - icon_size;
-                (ix - icon_gap - text_w, ix)
+                let tx = ix - icon_gap - text_w;
+                let w = text_w + icon_gap + icon_size + pad_x * 2.0;
+                (tx, ix, tx - pad_x, w)
             };
+
+            if cfg.draw_background && cfg.background_opacity > 0.0 {
+                let bg_color = with_alpha(alpha * cfg.background_opacity, 0xFF00_0000);
+                draw.fill([bg_x, y, bg_w, row_h], bg_color);
+            }
 
             draw.text(&label, [text_x, y + text_offset_y], text_color, true);
 
