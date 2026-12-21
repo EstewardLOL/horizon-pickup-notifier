@@ -87,8 +87,21 @@ jobs:
       - name: Build sandboxed WebAssembly .hmod
         run: cargo horizon-mod build --wasm
 
-      - name: Verify packaged .hmod artifact
-        run: cargo horizon-mod check "target/horizon-mod/${MOD_ID}.hmod"
+      - name: Locate and verify packaged .hmod artifact
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== target/horizon-mod/ contents ==="
+          ls -la target/horizon-mod/
+          hmod="$(find target/horizon-mod -maxdepth 1 -type f -name "${MOD_ID}*.hmod" | sort | head -n1)"
+          if [[ -z "$hmod" ]]; then
+            echo "::error::No ${MOD_ID}*.hmod file found in target/horizon-mod/"
+            exit 1
+          fi
+          echo "Found packaged mod: $hmod"
+          cargo horizon-mod check "$hmod"
+          echo "hmod_path=$hmod" >> "$GITHUB_OUTPUT"
 
       - name: Run unit tests
         run: cargo test
@@ -100,25 +113,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.MOD_ID }}-wasm
-          path: target/horizon-mod/${{ env.MOD_ID }}.hmod
+          path: ${{ steps.pkg.outputs.hmod_path }}
           if-no-files-found: error
           retention-days: 30
-
-      - name: Print Config/Rarity signatures (only on failure)
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set +e
-          WORK="$RUNNER_TEMP/sig-hints"
-          mkdir -p "$WORK"
-          gh release download "sdk-${HORIZON_REV}" --repo horizon-rust/horizon --pattern "api-source.tar.xz" --dir "$WORK" >/dev/null 2>&1
-          tar -xf "$WORK/api-source.tar.xz" -C "$WORK"
-          echo "=== game.rs Config impl ==="
-          sed -n '278,330p' "$WORK/crates/horizon-mod-vocab/src/game.rs"
-          echo "=== resource.rs rarity() ==="
-          sed -n '215,245p' "$WORK/crates/horizon-mod-vocab/src/content/resource.rs"
 
   release:
     name: Create GitHub Release
@@ -142,15 +139,19 @@ jobs:
         id: version
         shell: bash
         run: |
+          set -euo pipefail
           tag_version="${GITHUB_REF_NAME#v}"
           manifest_version="$(grep -E '^version\s*=' horizon-mod.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
           if [[ "$tag_version" != "$manifest_version" ]]; then
             echo "::warning::Tag version ($tag_version) differs from horizon-mod.toml version ($manifest_version); using tag version."
           fi
+          src_hmod="$(find dist -maxdepth 1 -type f -name '*.hmod' | sort | head -n1)"
           asset_name="${MOD_ID}-${tag_version}.hmod"
-          mv "dist/${MOD_ID}.hmod" "dist/${asset_name}"
-          echo "asset=dist/${asset_name}" >> "$GITHUB_OUTPUT"
-          echo "version=${tag_version}" >> "$GITHUB_OUTPUT"
+          asset_path="dist/${asset_name}"
+          if [[ "$src_hmod" != "$asset_path" ]]; then
+            mv "$src_hmod" "$asset_path"
+          fi
+          echo "asset=${asset_path}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
