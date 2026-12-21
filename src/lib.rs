@@ -4,26 +4,54 @@
 pub mod config;
 pub mod tracker;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use mod_api::{
     self, ClientHost, ClientLevelUnloadEvent, ClientTakeItemEntityEvent, ClientTickPostEvent,
-    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, DrawContext, HostSide, Hooks,
-    Identifier, RegisterConfigsEvent, RenderGuiPostEvent,
+    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, Corner, DrawContext,
+    HostSide, Hooks, Identifier, ItemRarity as ApiRarity, ItemResource, ItemStack,
+    RegisterConfigsEvent, Registrar, RenderGuiPostEvent, SettingChangedEvent, SettingSpec,
+    SettingValue,
 };
 
-use crate::config::{CONFIG_FILE_NAME, Config};
-use crate::tracker::{ItemRarity, NotificationEntry, PickupEvent, PickupKind, PickupTracker, argb};
+use crate::config::{
+    Anchor, CONFIG_FILE_NAME, Config, DisplayAmount, EntryBackground,
+};
+use crate::tracker::{
+    ItemRarity, NotificationEntry, PickupEvent, PickupKind, PickupTracker, argb,
+    rarity_for_item_id,
+};
 
 /// Must match `id` in `horizon-mod.toml`.
 const MOD_ID: &str = "pickup_notifier";
+
+const CAT_BEHAVIOR: &str = "pickup_notifier.category.behavior";
+const CAT_DISPLAY: &str = "pickup_notifier.category.display";
+const CAT_APPEARANCE: &str = "pickup_notifier.category.appearance";
+const CAT_FILTERS: &str = "pickup_notifier.category.filters";
 
 #[derive(Default)]
 struct ModState {
     config: Config,
     tracker: PickupTracker,
+    /// Single-item snapshots keyed by `NotificationEntry::seq` for glint/dye/trim icons.
+    icon_stacks: HashMap<u64, ItemStack>,
+    synced_host_settings: bool,
     logged_first_render: bool,
     logged_first_draw: bool,
+}
+
+impl ModState {
+    fn prune_icon_stacks(&mut self) {
+        let active: HashSet<u64> = self
+            .tracker
+            .visible_entries(self.config.anchor)
+            .into_iter()
+            .map(|entry| entry.seq)
+            .collect();
+        self.icon_stacks.retain(|seq, _| active.contains(seq));
+    }
 }
 
 #[derive(Default)]
@@ -42,26 +70,152 @@ impl PickUpNotifier {
         }
         let cfg = parsed.config.clone();
         if let Ok(mut state) = self.state.lock() {
-            state.config = parsed.config;
+            if state.synced_host_settings {
+                // Keep live Options > Mods widget values; reload TOML-only filter lists.
+                state.config.ignore_items = parsed.config.ignore_items;
+                state.config.allow_items = parsed.config.allow_items;
+                state.config.disable_in_creative = parsed.config.disable_in_creative;
+            } else {
+                state.config = parsed.config;
+            }
         }
         eprintln!(
-            "[{MOD_ID}] config loaded: file={} anchor={} max={} scale={:.2} items={} xp={} arrows={}",
+            "[{MOD_ID}] config loaded: file={} anchor={} bg={} max={} scale={:.2} icons={} ignore={} allow={}",
             file.file,
             cfg.anchor.as_str(),
+            cfg.entry_background.as_str(),
             cfg.max_entries,
             cfg.scale,
-            cfg.show_items,
-            cfg.show_xp,
-            cfg.show_arrows
+            cfg.draw_icons,
+            cfg.ignore_items.len(),
+            cfg.allow_items.len()
         );
     }
 
-    fn record_pickup(&self, pickup: PickupEvent, source: &str) {
+    fn sync_settings_from_host(&self, host: &dyn ClientHost) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let cfg = &mut state.config;
+
+        if let Some(v) = host.setting_bool("combine_entries") {
+            cfg.combine_entries = v;
+        }
+        if let Some(v) = host.setting_bool("add_experience_values") {
+            cfg.add_experience_values = v;
+        }
+        if let Some(v) = host.setting_f64("display_time_secs") {
+            cfg.display_time_secs = v as f32;
+        }
+        if let Some(v) = host.setting_f64("fade_duration_secs") {
+            cfg.fade_duration_secs = v as f32;
+        }
+        if let Some(v) = host.setting_f64("move_duration_secs") {
+            cfg.move_duration_secs = v as f32;
+        }
+        if let Some(v) = host.setting_bool("move_out_of_screen") {
+            cfg.move_out_of_screen = v;
+        }
+        if let Some(v) = host.setting_bool("fade_away") {
+            cfg.fade_away = v;
+        }
+        if let Some(v) = host.setting_f64("max_entries") {
+            cfg.max_entries = v.round().max(1.0) as usize;
+        }
+        if let Some(v) = host.setting_f64("max_height_ratio") {
+            cfg.max_height_ratio = v as f32;
+        }
+        if let Some(v) = host.setting_bool("hide_under_debug") {
+            cfg.hide_under_debug = v;
+        }
+
+        if let Some(idx) = host.setting_choice("anchor") {
+            cfg.anchor = anchor_from_index(idx);
+        }
+        if let Some(v) = host.setting_f64("offset_x") {
+            cfg.offset_x = v.round() as i32;
+        }
+        if let Some(v) = host.setting_f64("offset_y") {
+            cfg.offset_y = v.round() as i32;
+        }
+        if let Some(v) = host.setting_f64("scale") {
+            cfg.scale = v as f32;
+        }
+        if let Some(v) = host.setting_f64("row_spacing") {
+            cfg.row_spacing = v.round() as i32;
+        }
+        if let Some(v) = host.setting_bool("draw_icons") {
+            cfg.draw_icons = v;
+        }
+        if let Some(v) = host.setting_f64("icon_size") {
+            cfg.icon_size = v as f32;
+        }
+        if let Some(v) = host.setting_bool("display_item_name") {
+            cfg.display_item_name = v;
+        }
+        if let Some(idx) = host.setting_choice("display_amount") {
+            cfg.display_amount = display_amount_from_index(idx);
+        }
+        if let Some(v) = host.setting_bool("display_single_count") {
+            cfg.display_single_count = v;
+        }
+        if let Some(v) = host.setting_bool("amount_prefix") {
+            cfg.amount_prefix = v;
+        }
+
+        if let Some(idx) = host.setting_choice("entry_background") {
+            cfg.entry_background = background_from_index(idx);
+        }
+        if let Some(v) = host.setting_f64("background_opacity") {
+            cfg.background_opacity = v as f32;
+        }
+        if let Some(v) = host.setting_bool("text_shadow") {
+            cfg.text_shadow = v;
+        }
+        if let Some(rgb) = host.setting_color("default_color") {
+            cfg.default_color_rgb = rgb & 0x00FF_FFFF;
+        }
+        if let Some(v) = host.setting_bool("ignore_rarity") {
+            cfg.ignore_rarity = v;
+        }
+        if let Some(rgb) = host.setting_color("xp_color") {
+            cfg.xp_color_rgb = rgb & 0x00FF_FFFF;
+        }
+
+        if let Some(v) = host.setting_bool("show_items") {
+            cfg.show_items = v;
+        }
+        if let Some(v) = host.setting_bool("show_xp") {
+            cfg.show_xp = v;
+        }
+        if let Some(v) = host.setting_bool("show_arrows") {
+            cfg.show_arrows = v;
+        }
+
+        state.config = state.config.normalized();
+        state.synced_host_settings = true;
+    }
+
+    fn record_pickup(&self, pickup: PickupEvent, icon_stack: Option<ItemStack>, source: &str) {
         if let Ok(mut state) = self.state.lock() {
             let config = state.config.clone();
             let recorded = state.tracker.record(pickup.clone(), &config);
+            if recorded
+                && let Some(stack) = icon_stack
+                && let Some(latest_seq) = state
+                    .tracker
+                    .visible_entries(config.anchor)
+                    .into_iter()
+                    .map(|entry| entry.seq)
+                    .max()
+            {
+                state.icon_stacks.insert(latest_seq, stack);
+            }
+            if recorded {
+                state.prune_icon_stacks();
+            }
             eprintln!(
-                "[{MOD_ID}] pickup detected ({source}): {} x{} -> recorded={recorded} active={}",
+                "[{MOD_ID}] pickup ({source}): {} x{} -> recorded={recorded} active={}",
                 pickup.kind.display_name(),
                 pickup.count,
                 state.tracker.len()
@@ -70,10 +224,64 @@ impl PickUpNotifier {
     }
 }
 
+fn anchor_from_index(idx: u32) -> Anchor {
+    match idx {
+        0 => Anchor::TopLeft,
+        1 => Anchor::TopRight,
+        2 => Anchor::BottomLeft,
+        _ => Anchor::BottomRight,
+    }
+}
+
+fn display_amount_from_index(idx: u32) -> DisplayAmount {
+    match idx {
+        1 => DisplayAmount::Off,
+        _ => DisplayAmount::Text,
+    }
+}
+
+fn background_from_index(idx: u32) -> EntryBackground {
+    match idx {
+        1 => EntryBackground::Chat,
+        2 => EntryBackground::Pill,
+        _ => EntryBackground::None,
+    }
+}
+
+fn to_api_corner(anchor: Anchor) -> Corner {
+    match anchor {
+        Anchor::TopLeft => Corner::TopLeft,
+        Anchor::TopRight => Corner::TopRight,
+        Anchor::BottomLeft => Corner::BottomLeft,
+        Anchor::BottomRight => Corner::BottomRight,
+    }
+}
+
+fn map_api_rarity(rarity: ApiRarity, item_id: &str) -> ItemRarity {
+    match rarity {
+        ApiRarity::Common => ItemRarity::Common,
+        ApiRarity::Uncommon => ItemRarity::Uncommon,
+        ApiRarity::Rare => ItemRarity::Rare,
+        ApiRarity::Epic => ItemRarity::Epic,
+        _ => rarity_for_item_id(item_id),
+    }
+}
+
+fn add_setting(registrar: &mut dyn Registrar, category: &str, spec: SettingSpec) {
+    let key = spec.key.clone();
+    if let Err(err) = registrar.register_setting(spec) {
+        eprintln!("[{MOD_ID}] failed to register setting `{key}`: {err}");
+        return;
+    }
+    if let Err(err) = registrar.categorize_setting(&key, category) {
+        eprintln!("[{MOD_ID}] failed to categorize setting `{key}`: {err}");
+    }
+}
+
 fn item_pickup_from_entity(
     host: &mut dyn ClientHost,
     event: &ClientTakeItemEntityEvent,
-) -> (Option<PickupEvent>, &'static str) {
+) -> (Option<PickupEvent>, Option<ItemStack>, &'static str) {
     if let Some(item_entity) = host.item_entity(event.collected) {
         if let Some(stack) = item_entity.stack(host) {
             let item_id = stack.item().id(host);
@@ -82,11 +290,16 @@ fn item_pickup_from_entity(
             } else {
                 stack.count().max(1)
             };
+            let resource = ItemResource::of(&stack);
+            let rarity = map_api_rarity(resource.rarity(host), &item_id);
+            let custom_name = stack.display_name_plain(host);
+            let icon_stack = resource.to_stack(1);
             return (
                 Some(PickupEvent::new(
-                    PickupKind::item(&item_id, None, ItemRarity::Common),
+                    PickupKind::item(&item_id, custom_name.as_deref(), rarity),
                     count,
                 )),
+                icon_stack,
                 "item_stack",
             );
         }
@@ -97,6 +310,7 @@ fn item_pickup_from_entity(
                 PickupKind::item("minecraft:item", fallback_name.as_deref(), ItemRarity::Common),
                 count,
             )),
+            None,
             "item_entity_no_stack",
         );
     }
@@ -108,12 +322,366 @@ fn item_pickup_from_entity(
             PickupKind::item("minecraft:item", fallback_name.as_deref(), ItemRarity::Common),
             count,
         )),
+        None,
         "item_name_fallback",
     )
 }
 
 #[mod_api::horizon_mod]
 impl Hooks for PickUpNotifier {
+    fn register(&self, registrar: &mut dyn Registrar) {
+        // [behavior]
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle(
+                "combine_entries",
+                "pickup_notifier.setting.combine_entries",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.combine_entries.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle(
+                "add_experience_values",
+                "pickup_notifier.setting.add_experience_values",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.add_experience_values.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "display_time_secs",
+                "pickup_notifier.setting.display_time_secs",
+                0.5,
+                15.0,
+                0.5,
+                4.0,
+            )
+            .tooltip("pickup_notifier.setting.display_time_secs.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "fade_duration_secs",
+                "pickup_notifier.setting.fade_duration_secs",
+                0.0,
+                3.0,
+                0.1,
+                0.5,
+            )
+            .tooltip("pickup_notifier.setting.fade_duration_secs.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "move_duration_secs",
+                "pickup_notifier.setting.move_duration_secs",
+                0.0,
+                1.0,
+                0.05,
+                0.2,
+            )
+            .tooltip("pickup_notifier.setting.move_duration_secs.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle(
+                "move_out_of_screen",
+                "pickup_notifier.setting.move_out_of_screen",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.move_out_of_screen.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle("fade_away", "pickup_notifier.setting.fade_away", true)
+                .tooltip("pickup_notifier.setting.fade_away.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "max_entries",
+                "pickup_notifier.setting.max_entries",
+                1.0,
+                30.0,
+                1.0,
+                10.0,
+            )
+            .tooltip("pickup_notifier.setting.max_entries.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "max_height_ratio",
+                "pickup_notifier.setting.max_height_ratio",
+                0.1,
+                1.0,
+                0.05,
+                0.45,
+            )
+            .tooltip("pickup_notifier.setting.max_height_ratio.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle(
+                "hide_under_debug",
+                "pickup_notifier.setting.hide_under_debug",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.hide_under_debug.tooltip"),
+        );
+
+        // [display]
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::choice(
+                "anchor",
+                "pickup_notifier.setting.anchor",
+                [
+                    "pickup_notifier.anchor.top_left",
+                    "pickup_notifier.anchor.top_right",
+                    "pickup_notifier.anchor.bottom_left",
+                    "pickup_notifier.anchor.bottom_right",
+                ],
+                3,
+            )
+            .tooltip("pickup_notifier.setting.anchor.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "offset_x",
+                "pickup_notifier.setting.offset_x",
+                0.0,
+                200.0,
+                1.0,
+                8.0,
+            )
+            .tooltip("pickup_notifier.setting.offset_x.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "offset_y",
+                "pickup_notifier.setting.offset_y",
+                0.0,
+                200.0,
+                1.0,
+                20.0,
+            )
+            .tooltip("pickup_notifier.setting.offset_y.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "scale",
+                "pickup_notifier.setting.scale",
+                0.5,
+                3.0,
+                0.1,
+                1.0,
+            )
+            .tooltip("pickup_notifier.setting.scale.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "row_spacing",
+                "pickup_notifier.setting.row_spacing",
+                0.0,
+                12.0,
+                1.0,
+                2.0,
+            )
+            .tooltip("pickup_notifier.setting.row_spacing.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::toggle("draw_icons", "pickup_notifier.setting.draw_icons", true)
+                .tooltip("pickup_notifier.setting.draw_icons.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "icon_size",
+                "pickup_notifier.setting.icon_size",
+                8.0,
+                24.0,
+                1.0,
+                12.0,
+            )
+            .tooltip("pickup_notifier.setting.icon_size.tooltip"),
+        );
+        let _ = registrar.show_setting_when_choice(
+            "icon_size",
+            "draw_icons",
+            SettingValue::Toggle(true),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::toggle(
+                "display_item_name",
+                "pickup_notifier.setting.display_item_name",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.display_item_name.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::choice(
+                "display_amount",
+                "pickup_notifier.setting.display_amount",
+                [
+                    "pickup_notifier.display_amount.text",
+                    "pickup_notifier.display_amount.off",
+                ],
+                0,
+            )
+            .tooltip("pickup_notifier.setting.display_amount.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::toggle(
+                "display_single_count",
+                "pickup_notifier.setting.display_single_count",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.display_single_count.tooltip"),
+        );
+        let _ = registrar.show_setting_when_choice(
+            "display_single_count",
+            "display_amount",
+            SettingValue::Choice(0),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::toggle(
+                "amount_prefix",
+                "pickup_notifier.setting.amount_prefix",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.amount_prefix.tooltip"),
+        );
+        let _ = registrar.show_setting_when_choice(
+            "amount_prefix",
+            "display_amount",
+            SettingValue::Choice(0),
+        );
+
+        // [appearance]
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::choice(
+                "entry_background",
+                "pickup_notifier.setting.entry_background",
+                [
+                    "pickup_notifier.entry_background.none",
+                    "pickup_notifier.entry_background.chat",
+                    "pickup_notifier.entry_background.pill",
+                ],
+                0,
+            )
+            .tooltip("pickup_notifier.setting.entry_background.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::range(
+                "background_opacity",
+                "pickup_notifier.setting.background_opacity",
+                0.0,
+                1.0,
+                0.05,
+                0.45,
+            )
+            .tooltip("pickup_notifier.setting.background_opacity.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::toggle("text_shadow", "pickup_notifier.setting.text_shadow", true)
+                .tooltip("pickup_notifier.setting.text_shadow.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::color(
+                "default_color",
+                "pickup_notifier.setting.default_color",
+                0xFFFFFF,
+            )
+            .tooltip("pickup_notifier.setting.default_color.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::toggle(
+                "ignore_rarity",
+                "pickup_notifier.setting.ignore_rarity",
+                false,
+            )
+            .tooltip("pickup_notifier.setting.ignore_rarity.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::color("xp_color", "pickup_notifier.setting.xp_color", 0x80FF20)
+                .tooltip("pickup_notifier.setting.xp_color.tooltip"),
+        );
+
+        // [filters]
+        add_setting(
+            registrar,
+            CAT_FILTERS,
+            SettingSpec::toggle("show_items", "pickup_notifier.setting.show_items", true)
+                .tooltip("pickup_notifier.setting.show_items.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_FILTERS,
+            SettingSpec::toggle("show_xp", "pickup_notifier.setting.show_xp", true)
+                .tooltip("pickup_notifier.setting.show_xp.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_FILTERS,
+            SettingSpec::toggle("show_arrows", "pickup_notifier.setting.show_arrows", true)
+                .tooltip("pickup_notifier.setting.show_arrows.tooltip"),
+        );
+    }
+
+    fn setting_changed(&self, host: &mut dyn ClientHost, event: &mut SettingChangedEvent<'_>) {
+        if event.mod_id != MOD_ID {
+            return;
+        }
+        self.sync_settings_from_host(host);
+        eprintln!("[{MOD_ID}] setting updated: `{}`", event.key);
+    }
+
     fn register_configs(&self, _host: HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
         event.configs.push(mod_api::Config::new(
             MOD_ID,
@@ -121,7 +689,7 @@ impl Hooks for PickUpNotifier {
             &Config::default_toml(),
         ));
         eprintln!(
-            "[{MOD_ID}] init: registered client config `{CONFIG_FILE_NAME}` (hooks: client_take_item_entity, client_tick_post, render_gui_post)"
+            "[{MOD_ID}] init: registered client config `{CONFIG_FILE_NAME}` (hooks: register, setting_changed, client_take_item_entity, client_tick_post, render_gui_post)"
         );
     }
 
@@ -139,14 +707,9 @@ impl Hooks for PickUpNotifier {
         event: &mut ClientTakeItemEntityEvent,
     ) {
         let Some(entity_type) = event.collected.kind(host) else {
-            let (maybe_pickup, source) = item_pickup_from_entity(host, event);
+            let (maybe_pickup, icon_stack, source) = item_pickup_from_entity(host, event);
             if let Some(pickup) = maybe_pickup {
-                self.record_pickup(pickup, source);
-            } else {
-                eprintln!(
-                    "[{MOD_ID}] client_take_item_entity skipped: kind=None amount={}",
-                    event.amount
-                );
+                self.record_pickup(pickup, icon_stack, source);
             }
             return;
         };
@@ -156,36 +719,43 @@ impl Hooks for PickUpNotifier {
             .split_once(':')
             .map_or(type_id.as_str(), |(_, path)| path);
 
-        let (maybe_pickup, source) = match type_path {
+        let (maybe_pickup, icon_stack, source) = match type_path {
             "item" => item_pickup_from_entity(host, event),
             "experience_orb" => {
                 let amount = event.amount.max(1).unsigned_abs();
-                (Some(PickupEvent::new(PickupKind::Xp, amount)), "xp_orb")
+                (
+                    Some(PickupEvent::new(PickupKind::Xp, amount)),
+                    None,
+                    "xp_orb",
+                )
             }
             "arrow" | "spectral_arrow" | "trident" => {
                 let count = event.amount.max(1).unsigned_abs();
                 (
                     Some(PickupEvent::new(PickupKind::arrow(&type_id, None), count)),
+                    None,
                     "arrow",
                 )
             }
-            _ => {
-                eprintln!(
-                    "[{MOD_ID}] client_take_item_entity ignored entity type `{type_id}` amount={}",
-                    event.amount
-                );
-                return;
-            }
+            _ => return,
         };
 
         if let Some(pickup) = maybe_pickup {
-            self.record_pickup(pickup, source);
+            self.record_pickup(pickup, icon_stack, source);
         }
     }
 
-    fn client_tick_post(&self, _host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+        let needs_sync = self
+            .state
+            .lock()
+            .is_ok_and(|state| !state.synced_host_settings);
+        if needs_sync {
+            self.sync_settings_from_host(host);
+        }
         if let Ok(mut state) = self.state.lock() {
             state.tracker.tick();
+            state.prune_icon_stacks();
         }
     }
 
@@ -196,13 +766,15 @@ impl Hooks for PickUpNotifier {
     ) {
         if let Ok(mut state) = self.state.lock() {
             state.tracker.clear();
+            state.icon_stacks.clear();
         }
     }
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
-        let (config, entries, should_log_render, should_log_draw): (
+        let (config, entries, icon_stacks, should_log_render, should_log_draw): (
             Config,
             Vec<NotificationEntry>,
+            HashMap<u64, ItemStack>,
             bool,
             bool,
         ) = {
@@ -223,7 +795,12 @@ impl Hooks for PickUpNotifier {
             if log_draw {
                 state.logged_first_draw = true;
             }
-            (state.config.clone(), ordered, log_render, log_draw)
+            let stacks = if ordered.is_empty() {
+                HashMap::new()
+            } else {
+                state.icon_stacks.clone()
+            };
+            (state.config.clone(), ordered, stacks, log_render, log_draw)
         };
 
         let [gui_w, gui_h] = event.draw.size();
@@ -238,6 +815,12 @@ impl Hooks for PickUpNotifier {
             return;
         }
 
+        // `native_corner_shown(corner)` returns `true` when F3 leaves that corner FREE,
+        // and `false` when F3 is actively occupying it.
+        if config.hide_under_debug && !host.native_corner_shown(to_api_corner(config.anchor)) {
+            return;
+        }
+
         if should_log_draw {
             eprintln!(
                 "[{MOD_ID}] drawing {} notification(s) at gui={gui_w:.0}x{gui_h:.0} anchor={}",
@@ -246,7 +829,7 @@ impl Hooks for PickUpNotifier {
             );
         }
 
-        draw_notifications(host, event.draw, &config, &entries);
+        draw_notifications(host, event.draw, &config, &entries, &icon_stacks);
     }
 }
 
@@ -255,6 +838,7 @@ fn draw_notifications(
     draw: &mut dyn DrawContext,
     config: &Config,
     entries: &[NotificationEntry],
+    icon_stacks: &HashMap<u64, ItemStack>,
 ) {
     let [gui_w, gui_h] = draw.size();
     if !gui_w.is_finite() || !gui_h.is_finite() || gui_w <= 0.0 || gui_h <= 0.0 {
@@ -262,95 +846,182 @@ fn draw_notifications(
     }
 
     let scale = config.scale;
-    let pad_x = 5.0 * scale;
-    let pad_y = 3.0 * scale;
-    let accent_w = 2.0 * scale;
-    let icon_size = if config.show_icons { 12.0 * scale } else { 0.0 };
-    let icon_gap = if config.show_icons { 4.0 * scale } else { 0.0 };
+    let has_bg = config.entry_background != EntryBackground::None;
+    let pad_x = if has_bg { 4.0 * scale } else { 1.0 * scale };
+    let pad_y = if has_bg { 2.0 * scale } else { 1.0 * scale };
+    let accent_w = if config.entry_background == EntryBackground::Pill {
+        2.0 * scale
+    } else {
+        0.0
+    };
+    let icon_size = if config.draw_icons {
+        config.icon_size * scale
+    } else {
+        0.0
+    };
+    let icon_gap = if config.draw_icons { 4.0 * scale } else { 0.0 };
     let text_h = 8.0 * scale;
     let row_h = icon_size.max(text_h) + pad_y * 2.0;
-    let row_gap = 2.0 * scale;
+    let row_gap = config.row_spacing as f32 * scale;
 
-    let count = entries.len() as f32;
+    // Limit visible rows by configured max_height_ratio while keeping the newest entries.
+    let max_h = (gui_h * config.max_height_ratio).max(row_h);
+    let max_rows = (((max_h + row_gap) / (row_h + row_gap)).floor() as usize)
+        .max(1)
+        .min(config.max_entries);
+    let visible: &[NotificationEntry] = if entries.len() > max_rows {
+        if config.anchor.is_bottom() {
+            &entries[entries.len() - max_rows..]
+        } else {
+            &entries[..max_rows]
+        }
+    } else {
+        entries
+    };
+
+    let count = visible.len() as f32;
     let total_h = count * row_h + (count - 1.0).max(0.0) * row_gap;
     let start_y = if config.anchor.is_bottom() {
         gui_h - config.offset_y as f32 - total_h
     } else {
         config.offset_y as f32
     };
-    let mut y = start_y.clamp(0.0, (gui_h - total_h).max(0.0));
+    let mut y = start_y.clamp(0.0, (gui_h - total_h).max(0.0)).round();
 
-    for entry in entries {
-        let alpha = entry.alpha();
+    for entry in visible {
+        let alpha = entry.alpha(config.fade_away);
         if alpha <= 0.01 {
-            y += row_h + row_gap;
+            y += (row_h + row_gap).round();
             continue;
         }
 
-        let label = entry.formatted_label();
-        let text_w = draw.text_width(&label) * scale;
-        let content_w = if config.show_icons {
-            icon_size + icon_gap + text_w
+        let label = entry.formatted_label(config);
+        let text_w = if label.is_empty() {
+            0.0
         } else {
-            text_w
+            draw.text_width(&label) * scale
         };
-        let box_w = accent_w + pad_x + content_w + pad_x;
-        let raw_x = if config.anchor.is_right() {
-            gui_w - config.offset_x as f32 - box_w
-        } else {
-            config.offset_x as f32
+        let content_w = match (config.draw_icons, !label.is_empty()) {
+            (true, true) => icon_size + icon_gap + text_w,
+            (true, false) => icon_size,
+            (false, true) => text_w,
+            (false, false) => 0.0,
         };
-        let x = raw_x.clamp(0.0, (gui_w - box_w).max(0.0));
-
-        let accent_rgb = entry.kind.text_color_rgb();
-        if config.show_background {
-            draw.fill([x, y, box_w, row_h], argb(0x101010, alpha * 0.68));
-            let accent_x = if config.anchor.is_right() {
-                x + box_w - accent_w
-            } else {
-                x
-            };
-            draw.fill([accent_x, y, accent_w, row_h], argb(accent_rgb, alpha * 0.90));
+        if content_w <= 0.0 {
+            y += (row_h + row_gap).round();
+            continue;
         }
 
-        let mut cursor_x = if config.anchor.is_right() {
-            x + pad_x
+        let box_w = accent_w + pad_x + content_w + pad_x;
+        let base_x = if config.anchor.is_right() {
+            (gui_w - config.offset_x as f32 - box_w).clamp(0.0, (gui_w - box_w).max(0.0))
         } else {
-            x + accent_w + pad_x
+            (config.offset_x as f32).clamp(0.0, (gui_w - box_w).max(0.0))
         };
 
-        if config.show_icons {
-            let icon_y = y + (row_h - icon_size) * 0.5;
+        let slide = entry.slide_offset_ratio(config.move_duration_secs, config.move_out_of_screen);
+        let slide_distance = box_w + config.offset_x.max(0) as f32 + 6.0 * scale;
+        let x = if config.anchor.is_right() {
+            base_x + slide * slide_distance
+        } else {
+            base_x - slide * slide_distance
+        };
+
+        let text_rgb = entry.kind.text_color_rgb(config);
+        match config.entry_background {
+            EntryBackground::None => {}
+            EntryBackground::Chat => {
+                draw.fill(
+                    [x, y, box_w, row_h],
+                    argb(0x000000, alpha * config.background_opacity),
+                );
+            }
+            EntryBackground::Pill => {
+                draw.fill(
+                    [x, y, box_w, row_h],
+                    argb(0x080808, alpha * config.background_opacity),
+                );
+                let accent_x = if config.anchor.is_right() {
+                    x + box_w - accent_w
+                } else {
+                    x
+                };
+                draw.fill([accent_x, y, accent_w, row_h], argb(text_rgb, alpha * 0.90));
+            }
+        }
+
+        let (text_x, icon_x) = if config.anchor.is_right() {
+            // Outer-edge icon on the right: `3x Chest [icon]`
+            let icon_x = x + box_w - accent_w - pad_x - icon_size;
+            let text_x = if config.draw_icons {
+                icon_x - icon_gap - text_w
+            } else {
+                x + box_w - accent_w - pad_x - text_w
+            };
+            (text_x, icon_x)
+        } else {
+            // Outer-edge icon on the left: `[icon] 3x Chest`
+            let icon_x = x + accent_w + pad_x;
+            let text_x = if config.draw_icons {
+                icon_x + icon_size + icon_gap
+            } else {
+                icon_x
+            };
+            (text_x, icon_x)
+        };
+
+        if config.draw_icons {
+            let icon_y = (y + (row_h - icon_size) * 0.5).round();
+            let draw_icon_x = if slide <= 0.001 {
+                icon_x.round()
+            } else {
+                icon_x
+            };
             match &entry.kind {
                 PickupKind::Xp => {
                     let orb_pad = 2.0 * scale;
                     let orb_size = (icon_size - orb_pad * 2.0).max(2.0);
                     draw.fill_gradient(
-                        [cursor_x + orb_pad, icon_y + orb_pad, orb_size, orb_size],
+                        [draw_icon_x + orb_pad, icon_y + orb_pad, orb_size, orb_size],
                         argb(0xE8FF66, alpha),
-                        argb(0x42B814, alpha),
+                        argb(config.xp_color_rgb, alpha),
                     );
                 }
                 PickupKind::Item { id, .. } | PickupKind::Arrow { id, .. } => {
-                    if let Ok(ident) = Identifier::parse(id)
+                    let drew_stack = icon_stacks
+                        .get(&entry.seq)
+                        .is_some_and(|stack| draw.item_stack(stack, [draw_icon_x, icon_y], icon_size));
+                    if !drew_stack
+                        && let Ok(ident) = Identifier::parse(id)
                         && let Some(item_key) = host.item_key(&ident)
                     {
-                        let _ = draw.item(item_key, [cursor_x, icon_y], icon_size);
+                        let _ = draw.item(item_key, [draw_icon_x, icon_y], icon_size);
                     }
                 }
             }
-            cursor_x += icon_size + icon_gap;
         }
 
-        let text_y = y + (row_h - text_h) * 0.5;
-        draw.text_scaled(
-            &label,
-            [cursor_x, text_y],
-            argb(accent_rgb, alpha),
-            true,
-            scale,
-        );
+        if !label.is_empty() {
+            let text_y = (y + (row_h - text_h) * 0.5).round();
+            let draw_text_x = if slide <= 0.001 {
+                text_x.round()
+            } else {
+                text_x
+            };
+            let color = argb(text_rgb, alpha);
+            if (scale - 1.0).abs() < 1e-3 {
+                draw.text(&label, [draw_text_x, text_y], color, config.text_shadow);
+            } else {
+                draw.text_scaled(
+                    &label,
+                    [draw_text_x, text_y],
+                    color,
+                    config.text_shadow,
+                    scale,
+                );
+            }
+        }
 
-        y += row_h + row_gap;
+        y += (row_h + row_gap).round();
     }
 }

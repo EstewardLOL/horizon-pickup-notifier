@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -15,154 +18,182 @@ concurrency:
 
 env:
   # Exact Nightly 2026-12-20 (c666da0) commit SHA.
+  # Keep this in sync with [package.metadata.horizon].sdk in Cargo.toml.
   HORIZON_REV: c666da0ce8ba97d5542e9d321d40f9df10455e29
+  ARTIFACT_NAME: horizon-pickup-notifier-wasm
+  CARGO_TERM_COLOR: always
 
 jobs:
-  probe:
-    name: Probe Dec 20 SDK (settings, rarity, text & client APIs)
+  build:
+    name: Check, Test, Lint & Build WASM
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download api-source.tar.xz & extract signatures to probe.txt
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify HORIZON_REV matches Cargo.toml
         shell: bash
         run: |
-          set +e
-          OUT="probe.txt"
-          RAW="$RUNNER_TEMP/probe-raw.txt"
-          : > "$RAW"
-          WORK="$RUNNER_TEMP/dec20-probe"
-          rm -rf "$WORK"
-          mkdir -p "$WORK"
-
-          gh release download "sdk-${HORIZON_REV}" \
-            --repo horizon-rust/horizon \
-            --pattern "api-source.tar.xz" \
-            --dir "$WORK"
-          tar -xf "$WORK/api-source.tar.xz" -C "$WORK"
-
-          python3 - "$WORK" >> "$RAW" 2>&1 <<'PY'
-          import pathlib, re, sys
-          root = pathlib.Path(sys.argv[1])
-          vocab = root / "crates/horizon-mod-vocab"
-          gen = vocab / "generated/mod_api_generated.rs"
-          gen_host = vocab / "generated/mod_api_generated_host.rs"
-
-          def dump_file(rel, title=None):
-              p = root / rel
-              if not p.exists():
-                  print(f"\n--- MISSING: {rel} ---")
-                  return
-              text = p.read_text(errors="replace")
-              lines = text.splitlines()
-              print(f"\n\n=== FILE: {title or rel} ({len(lines)} lines, {len(text)} bytes) ===")
-              for i, l in enumerate(lines, 1):
-                  print(f"{i}: {l}")
-
-          def grep_files(files, pattern, before=1, after=4, title=""):
-              print(f"\n\n=== GREP: {title} ===")
-              rx = re.compile(pattern)
-              for f in files:
-                  if not f.exists():
-                      continue
-                  lines = f.read_text(errors="replace").splitlines()
-                  hits = [i for i, l in enumerate(lines) if rx.search(l)]
-                  if not hits:
-                      continue
-                  print(f"\n-- {f.relative_to(root)} ({len(hits)} hits) --")
-                  shown = set()
-                  for i in hits:
-                      for j in range(max(0, i - before), min(len(lines), i + after + 1)):
-                          if j not in shown:
-                              shown.add(j)
-                              print(f"  {j+1}: {lines[j]}")
-
-          src_files = sorted(
-              f for f in (root / "crates/horizon-mod-vocab/src").rglob("*.rs")
-              if not str(f).endswith("_tests.rs") and "fixtures" not in str(f) and "src/hooks/" not in str(f)
-          )
-
-          print("============================================================")
-          print("1. SETTINGS UI (Options > Mods > Config button)")
-          print("============================================================")
-          setting_files = sorted(
-              f for f in root.rglob("*.rs")
-              if "setting" in f.name.lower()
-              and not str(f).endswith("_tests.rs")
-              and "fixtures" not in str(f)
-              and "src/hooks/" not in str(f)
-          )
-          print("Setting files found:", [str(f.relative_to(root)) for f in setting_files])
-          for f in setting_files:
-              dump_file(str(f.relative_to(root)))
-
-          grep_files(
-              [gen, gen_host, root / "crates/horizon-mod-api/src/lib.rs"] + src_files,
-              r'register_setting|SettingSpec|SettingKind|SettingChoice|SettingValue|setting_changed|SettingChangedEvent|fn setting_(bool|f64|i64|i32|u32|choice|color|text|string|int|float|enum)\b',
-              before=1, after=4,
-              title="All register_setting / Setting* / setting_* signatures"
-          )
-
-          print("\n============================================================")
-          print("2. LIVE ITEM RARITY & STACK METADATA (resource.rs)")
-          print("============================================================")
-          dump_file("crates/horizon-mod-vocab/src/content/resource.rs")
-
-          print("\n============================================================")
-          print("3. ItemStack (display_name, enchantments, rarity, derives)")
-          print("============================================================")
-          dump_file("crates/horizon-mod-vocab/src/item/item_stack.rs")
-
-          print("\n============================================================")
-          print("4. Text (plain-string conversion, Display, literal)")
-          print("============================================================")
-          dump_file("crates/horizon-mod-vocab/src/text/mod.rs")
-
-          print("\n============================================================")
-          print("5. CLIENT VIEW, GAME MODE, LOCAL PLAYER & HUD HELPERS")
-          print("============================================================")
-          for rel in [
-              "crates/horizon-mod-vocab/src/host/client_view.rs",
-              "crates/horizon-mod-vocab/src/host/menus.rs",
-              "crates/horizon-mod-vocab/src/client/extras_hud.rs",
-              "crates/horizon-mod-vocab/src/client/extras.rs",
-              "crates/horizon-mod-vocab/src/host/draw.rs",
-              "crates/horizon-mod-vocab/src/hooks/setting_changed.rs",
-          ]:
-              dump_file(rel)
-
-          grep_files(
-              [gen_host] + src_files,
-              r'fn (local_player|game_mode|game_type|is_creative|abilities|entity_id|is_local|as_entity|player_game_mode|creative)\b',
-              before=0, after=3,
-              title="local_player / game_mode / creative / entity_id"
-          )
-
-          grep_files(
-              [gen_host],
-              r'impl (EntityRef|PlayerRef|ItemEntityRef)\b|pub fn (id|entity|kind|name|uuid|game_mode|game_type|stack|experience)\s*\(',
-              before=0, after=2,
-              title="EntityRef / PlayerRef / ItemEntityRef methods"
-          )
-          PY
-
-          ORIG=$(wc -c < "$RAW")
-          # Safety cap: 320,000 bytes (~80K tokens, strictly under 100K tokens).
-          LIMIT=320000
-          if [[ "$ORIG" -gt "$LIMIT" ]]; then
-            head -c "$LIMIT" "$RAW" > "$OUT"
-            printf '\n\n[SAFETY TRUNCATION at 320 KB (~80K tokens); raw was %s bytes]\n' "$ORIG" >> "$OUT"
-          else
-            cp "$RAW" "$OUT"
+          cargo_sdk="$(grep -E '^\s*sdk\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([0-9a-f]{40})".*/\1/')"
+          if [[ "$cargo_sdk" != "$HORIZON_REV" ]]; then
+            echo "::error::HORIZON_REV ($HORIZON_REV) does not match Cargo.toml sdk ($cargo_sdk)."
+            exit 1
           fi
-          echo "=== PROBE READY ==="
-          wc -lc "$OUT"
+          echo "Verified pinned Horizon SDK revision (Nightly 2026-12-20): $HORIZON_REV"
 
-      - name: Upload probe.txt artifact
+      - name: Install Rust toolchain and WASM target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Ensure wasm32-unknown-unknown target is installed
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache Cargo registry, git, and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "${{ env.HORIZON_REV }}"
+
+      - name: Cache cargo-horizon-mod binary
+        id: cache-horizon-tool
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/horizon-bin/bin
+          key: cargo-horizon-mod-${{ runner.os }}-${{ env.HORIZON_REV }}
+
+      - name: Add cached cargo-horizon-mod to PATH
+        run: echo "$HOME/.local/horizon-bin/bin" >> "$GITHUB_PATH"
+
+      - name: Install cargo-horizon-mod (on cache miss)
+        if: steps.cache-horizon-tool.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/horizon-bin/bin"
+          cargo install --locked \
+            --root "$HOME/.local/horizon-bin" \
+            --git https://github.com/horizon-rust/horizon \
+            --rev "$HORIZON_REV" \
+            cargo-horizon-mod
+
+      - name: Cache pinned Horizon SDK (.horizon/sdk/)
+        uses: actions/cache@v4
+        with:
+          path: .horizon/sdk
+          key: horizon-sdk-${{ runner.os }}-${{ env.HORIZON_REV }}
+
+      - name: Check if cached SDK is ready for pre-build checks
+        id: sdk
+        shell: bash
+        run: |
+          if [[ -d .horizon/sdk/api/crates/horizon-mod-api ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "SDK not cached yet; fast checks will run right after build --wasm fetches .horizon/sdk/."
+          fi
+
+      - name: Fast pre-build checks (manifest, tests, clippy)
+        if: steps.sdk.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -qE '^\s*\[wasm\]' horizon-mod.toml; then
+            cargo horizon-mod check
+          else
+            echo "Skipping pre-build 'cargo horizon-mod check' (source repo has no [wasm] table yet; packaged .hmod is checked after build --wasm)."
+          fi
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Build sandboxed WebAssembly .hmod
+        run: cargo horizon-mod build --wasm
+
+      - name: Locate and verify packaged .hmod artifact(s)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          hmods=(target/horizon-mod/*.hmod)
+          if [[ ${#hmods[@]} -eq 0 ]]; then
+            echo "=== target/horizon-mod/ contents ==="
+            ls -la target/horizon-mod/ || true
+            echo "::error::No *.hmod file found in target/horizon-mod/"
+            exit 1
+          fi
+          echo "=== target/horizon-mod/ contents ==="
+          ls -la target/horizon-mod/
+          for hmod in "${hmods[@]}"; do
+            echo "Verifying packaged mod: $hmod"
+            cargo horizon-mod check "$hmod"
+          done
+
+      - name: Run tests & clippy (cold SDK cache fallback)
+        if: steps.sdk.outputs.ready != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Upload .hmod artifact
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: dec20-settings-rarity-probe
-          path: probe.txt
-          if-no-files-found: error
-          retention-days: 14
+          name: ${{ env.ARTIFACT_NAME }}
+          path: target/horizon-mod/*.hmod
+          if-no-files-found: warn
+          retention-days: 30
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built .hmod artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: dist
+
+      - name: Prepare versioned .hmod file
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          hmods=(dist/*.hmod)
+          if [[ ${#hmods[@]} -eq 0 ]]; then
+            echo "=== dist/ contents ==="
+            ls -la dist/ || true
+            echo "::error::No *.hmod file found in downloaded artifact."
+            exit 1
+          fi
+          tag_version="${GITHUB_REF_NAME#v}"
+          manifest_version="$(grep -E '^version\s*=' horizon-mod.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          manifest_id="$(grep -E '^id\s*=' horizon-mod.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ "$tag_version" != "$manifest_version" ]]; then
+            echo "::warning::Tag version ($tag_version) differs from horizon-mod.toml version ($manifest_version); using tag version."
+          fi
+          src_hmod="${hmods[0]}"
+          asset_id="${manifest_id:-$(basename "$src_hmod" .hmod)}"
+          asset_path="dist/${asset_id}-${tag_version}.hmod"
+          if [[ "$src_hmod" != "$asset_path" ]]; then
+            mv "$src_hmod" "$asset_path"
+          fi
+          echo "asset=${asset_path}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.version.outputs.asset }}
+          generate_release_notes: true
