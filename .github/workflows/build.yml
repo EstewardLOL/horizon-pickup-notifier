@@ -23,11 +23,11 @@ jobs:
           path: .horizon/sdk
           key: horizon-sdk-c666da0-${{ runner.os }}
 
-      - name: Print Exact SettingSpec + Command Usage Parser
+      - name: Print SettingSpec Constructors + Client Command Hook
         run: |
-          echo "=== SETTING_SPEC ==="
-          grep -rl --exclude-dir=target "struct SettingSpec\b" .horizon/sdk/api/crates/ | xargs head -n 180 || true
-          echo "=== COMMAND TYPES TAIL ==="
-          cat .horizon/sdk/api/crates/horizon-mod-vocab/src/command/types.rs || true
-          echo "=== COMMAND USAGE PARSER ==="
-          grep -rn -C 15 '"greedy"\|"word"\|"string"' .horizon/sdk/api/crates/horizon-mod-vocab/src/command/ | head -n 120 || true
+          echo "=== SETTING_SPEC CONSTRUCTORS ==="
+          FILE=$(grep -rl --exclude-dir=target "struct SettingSpec\b" .horizon/sdk/api/crates/ | head -n 1)
+          sed -n '180,360p' "$FILE" || true
+          echo "=== REGISTER_CLIENT_COMMANDS ==="
+          cat .horizon/sdk/api/crates/horizon-mod-vocab/src/hooks/register_client_commands.rs || true
+          grep -rn --exclude-dir=target -A 25 "pub struct CommandEvent" .horizon/sdk/api/crates/ || true
