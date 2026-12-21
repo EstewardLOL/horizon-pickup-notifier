@@ -17,62 +17,28 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Restore cargo-horizon-mod binary (2026-12-20)
-        id: cache-tool
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cargo/bin/cargo-horizon-mod
-          key: cargo-horizon-mod-${{ runner.os }}-v2-c666da0
-
-      - name: Install Horizon Mod Tooling
-        if: steps.cache-tool.outputs.cache-hit != 'true'
-        run: |
-          cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
-
-      - name: Save cargo-horizon-mod binary
-        if: always() && steps.cache-tool.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cargo/bin/cargo-horizon-mod
-          key: cargo-horizon-mod-${{ runner.os }}-v2-c666da0
-
-      - name: Pin 2026-12-20 (c666da0) SDK SHA
-        run: |
-          SDK_SHA=$(git ls-remote https://github.com/horizon-rust/horizon.git refs/tags/nightly-source/2026-12-20-c666da0 | awk '{print $1}')
-          if [ -z "$SDK_SHA" ]; then
-            SDK_SHA=$(git ls-remote https://github.com/horizon-rust/horizon.git refs/heads/main | awk '{print $1}')
-          fi
-          echo "SDK SHA: $SDK_SHA"
-          sed -i "s/^sdk = .*/sdk = \"$SDK_SHA\"/" Cargo.toml
-
       - name: Cache Horizon SDK (c666da0)
         uses: actions/cache@v4
         with:
           path: .horizon/sdk
           key: horizon-sdk-c666da0-${{ runner.os }}
 
-      - name: Cache Rustup + Cargo Group Target (c666da0)
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.rustup/toolchains
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/horizon-mod/group
-          key: horizon-pickup-c666da0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'src/**') }}
-          restore-keys: |
-            horizon-pickup-c666da0-${{ runner.os }}-
+      - name: Dump ConfigFiles + Client Pickup + XP APIs
+        run: |
+          echo "=== CONFIG_FILES TRAIT & CONFIG_PATH ==="
+          grep -rn --exclude-dir=target -A 40 "pub trait ConfigFiles\b" .horizon/sdk/api/crates/ || true
+          grep -rn --exclude-dir=target -A 25 "pub struct ConfigPath\b" .horizon/sdk/api/crates/ || true
 
-      - name: Build Pick Up Notifier .hmod
-        run: cargo horizon-mod build --wasm
+          echo "=== CLIENT PICKUP / TAKE_ITEM / XP / PACKET HOOKS ==="
+          GEN=".horizon/sdk/api/crates/horizon-mod-vocab/generated/mod_api_generated.rs"
+          grep -ni -C 2 -E "fn .*(pickup|take_item|collect|xp|experience|client_packet|packet_received|screen_open|open_screen)\(" "$GEN" | head -n 140 || true
 
-      - name: Upload .hmod Package
-        uses: actions/upload-artifact@v4
-        with:
-          name: pickup-notifier-mod
-          path: target/horizon-mod/*.hmod
+          echo "=== PLAYERREF XP / EXPERIENCE METHODS ==="
+          HOST=".horizon/sdk/api/crates/horizon-mod-vocab/generated/mod_api_generated_host.rs"
+          grep -ni -C 3 -E "pub fn .*(xp|experience|exp|level|progress)\b" "$HOST" | head -n 100 || true
+
+          echo "=== PLAYER_XP / XP STRUCTS ==="
+          grep -rn --exclude-dir=target -A 15 -E "pub struct (PlayerXp|PlayerExperience|Experience|Xp)[A-Za-z0-9_]*\b" .horizon/sdk/api/crates/ | head -n 80 || true
+
+          echo "=== CLIENT_VIEW / CLIENT_PACKET / DATA_FILE_MAX ==="
+          grep -rn --exclude-dir=target -E "DATA_FILE_MAX|fn open_screen|fn has_screen|fn current_screen" .horizon/sdk/api/crates/ | head -n 40 || true
