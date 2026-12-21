@@ -214,13 +214,13 @@ fn detect_rarity(host: &dyn Host, stack: &ItemStack, item_id: &str) -> Rarity {
     if let Some(id) = ComponentId::new("minecraft:rarity")
         && let Some(Tag::String(s)) = ItemResource::of(stack).value(host, &id)
     {
-        if eq_nbt_str(s, "epic") || eq_nbt_str(s, "minecraft:epic") {
+        if eq_nbt_str(&s, "epic") || eq_nbt_str(&s, "minecraft:epic") {
             rarity = Rarity::Epic;
-        } else if eq_nbt_str(s, "rare") || eq_nbt_str(s, "minecraft:rare") {
+        } else if eq_nbt_str(&s, "rare") || eq_nbt_str(&s, "minecraft:rare") {
             rarity = Rarity::Rare;
-        } else if eq_nbt_str(s, "uncommon") || eq_nbt_str(s, "minecraft:uncommon") {
+        } else if eq_nbt_str(&s, "uncommon") || eq_nbt_str(&s, "minecraft:uncommon") {
             rarity = Rarity::Uncommon;
-        } else if eq_nbt_str(s, "common") || eq_nbt_str(s, "minecraft:common") {
+        } else if eq_nbt_str(&s, "common") || eq_nbt_str(&s, "minecraft:common") {
             rarity = Rarity::Common;
         }
     }
