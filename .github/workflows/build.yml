@@ -23,22 +23,14 @@ jobs:
           path: .horizon/sdk
           key: horizon-sdk-c666da0-${{ runner.os }}
 
-      - name: Dump ConfigFiles + Client Pickup + XP APIs
+      - name: Dump PlayerRef XP + ClientPacket + ConfigPath::new
         run: |
-          echo "=== CONFIG_FILES TRAIT & CONFIG_PATH ==="
-          grep -rn --exclude-dir=target -A 40 "pub trait ConfigFiles\b" .horizon/sdk/api/crates/ || true
-          grep -rn --exclude-dir=target -A 25 "pub struct ConfigPath\b" .horizon/sdk/api/crates/ || true
-
-          echo "=== CLIENT PICKUP / TAKE_ITEM / XP / PACKET HOOKS ==="
-          GEN=".horizon/sdk/api/crates/horizon-mod-vocab/generated/mod_api_generated.rs"
-          grep -ni -C 2 -E "fn .*(pickup|take_item|collect|xp|experience|client_packet|packet_received|screen_open|open_screen)\(" "$GEN" | head -n 140 || true
-
-          echo "=== PLAYERREF XP / EXPERIENCE METHODS ==="
           HOST=".horizon/sdk/api/crates/horizon-mod-vocab/generated/mod_api_generated_host.rs"
-          grep -ni -C 3 -E "pub fn .*(xp|experience|exp|level|progress)\b" "$HOST" | head -n 100 || true
-
-          echo "=== PLAYER_XP / XP STRUCTS ==="
-          grep -rn --exclude-dir=target -A 15 -E "pub struct (PlayerXp|PlayerExperience|Experience|Xp)[A-Za-z0-9_]*\b" .horizon/sdk/api/crates/ | head -n 80 || true
-
-          echo "=== CLIENT_VIEW / CLIENT_PACKET / DATA_FILE_MAX ==="
-          grep -rn --exclude-dir=target -E "DATA_FILE_MAX|fn open_screen|fn has_screen|fn current_screen" .horizon/sdk/api/crates/ | head -n 40 || true
+          echo "=== PLAYERREF XP / EXPERIENCE ==="
+          awk '/^impl PlayerRef \{/,/^\}/' "$HOST" | grep -ni -C 2 -E "xp|experience|exp|level|progress" || true
+          echo "=== ALL PLAYERREF FNS ==="
+          awk '/^impl PlayerRef \{/,/^\}/' "$HOST" | grep -E "^\s*pub fn " || true
+          echo "=== CLIENT_PACKET STRUCT ==="
+          grep -rn --exclude-dir=target -A 25 "pub struct ClientPacket\b" .horizon/sdk/api/crates/ || true
+          echo "=== CONFIG_FILE_ERROR ==="
+          grep -rn --exclude-dir=target -A 15 "pub enum ConfigFileError\b" .horizon/sdk/api/crates/ || true
