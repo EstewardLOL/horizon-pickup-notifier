@@ -1,12 +1,14 @@
 [package]
-name = "pickup_notifier"
-version = "1.0.0"
+name = "mod-pick_up_notifier"
+version = "0.1.0"
 edition = "2024"
-
-[lib]
-crate-type = ["cdylib"]
+description = "Client-side Pick Up Notifier mod for Horizon (Minecraft 26.3 in Rust), built as a sandboxed WebAssembly .hmod."
+license = "MIT"
 
 [dependencies]
+# Exact pinned SDK API crate for Nightly 2026-12-20 (c666da0),
+# fetched into .horizon/sdk/ by `cargo horizon-mod`.
+# Do not change this to a version, git, or registry dependency.
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
 
 [package.metadata.horizon]

@@ -1,78 +1,280 @@
-name: Build Pick Up Notifier
+name: Build WASM .hmod
 
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - 'src/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'horizon-mod.toml'
-      - '.github/workflows/build.yml'
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      probe_only:
+        description: "Inspect the pinned Horizon SDK hooks/APIs and print them to the log"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Exact Nightly 2026-12-20 (c666da0) commit SHA.
+  # Keep this in sync with [package.metadata.horizon].sdk in Cargo.toml.
+  HORIZON_REV: c666da0ce8ba97d5542e9d321d40f9df10455e29
+  MOD_ID: pick_up_notifier
+  CARGO_TERM_COLOR: always
 
 jobs:
   build:
+    name: Probe, Check, Test, Lint & Build WASM
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout Code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust
+      - name: Verify HORIZON_REV matches Cargo.toml and detect mode
+        id: mode
+        shell: bash
+        run: |
+          cargo_sdk="$(grep -E '^\s*sdk\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([0-9a-f]{40})".*/\1/')"
+          if [[ "$cargo_sdk" != "$HORIZON_REV" ]]; then
+            echo "::error::HORIZON_REV ($HORIZON_REV) does not match Cargo.toml sdk ($cargo_sdk)."
+            exit 1
+          fi
+          echo "Verified pinned Horizon SDK revision (Nightly 2026-12-20): $HORIZON_REV"
+
+          if [[ -f src/lib.rs ]]; then
+            echo "has_src=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_src=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ "${{ inputs.probe_only }}" == "true" ]] || [[ ! -f src/lib.rs ]]; then
+            echo "run_probe=true" >> "$GITHUB_OUTPUT"
+            echo "Mode: SDK probe (will inspect Dec 20 SDK and print APIs)"
+          else
+            echo "run_probe=false" >> "$GITHUB_OUTPUT"
+            echo "Mode: full check/test/clippy/WASM build"
+          fi
+
+      - name: Verify Dec 20 SDK release on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_TAG="sdk-${HORIZON_REV}"
+          echo "=== SDK RELEASE: ${SDK_TAG} ==="
+          gh release view "$SDK_TAG" \
+            --repo horizon-rust/horizon \
+            --json tagName,name,publishedAt,targetCommitish,assets \
+            || echo "Warning: could not query release ${SDK_TAG}"
+
+      - name: Install Rust toolchain and WASM target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
 
-      - name: Restore cargo-horizon-mod binary (2026-12-20)
-        id: cache-tool
-        uses: actions/cache/restore@v4
+      - name: Ensure wasm32-unknown-unknown target is installed
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache Cargo registry, git, and target
+        uses: Swatinem/rust-cache@v2
         with:
-          path: ~/.cargo/bin/cargo-horizon-mod
-          key: cargo-horizon-mod-${{ runner.os }}-v2-c666da0
+          shared-key: "${{ env.HORIZON_REV }}"
 
-      - name: Install Horizon Mod Tooling
-        if: steps.cache-tool.outputs.cache-hit != 'true'
-        run: |
-          cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
-
-      - name: Save cargo-horizon-mod binary
-        if: always() && steps.cache-tool.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+      - name: Cache cargo-horizon-mod binary
+        id: cache-horizon-tool
+        uses: actions/cache@v4
         with:
-          path: ~/.cargo/bin/cargo-horizon-mod
-          key: cargo-horizon-mod-${{ runner.os }}-v2-c666da0
+          path: ~/.local/horizon-bin/bin
+          key: cargo-horizon-mod-${{ runner.os }}-${{ env.HORIZON_REV }}
 
-      - name: Pin 2026-12-20 (c666da0) SDK SHA
+      - name: Add cached cargo-horizon-mod to PATH
+        run: echo "$HOME/.local/horizon-bin/bin" >> "$GITHUB_PATH"
+
+      - name: Install cargo-horizon-mod (on cache miss)
+        if: steps.cache-horizon-tool.outputs.cache-hit != 'true'
+        shell: bash
         run: |
-          SDK_SHA=$(git ls-remote https://github.com/horizon-rust/horizon.git refs/tags/nightly-source/2026-12-20-c666da0 | awk '{print $1}')
-          if [ -z "$SDK_SHA" ]; then
-            SDK_SHA=$(git ls-remote https://github.com/horizon-rust/horizon.git refs/heads/main | awk '{print $1}')
-          fi
-          echo "SDK SHA: $SDK_SHA"
-          sed -i "s/^sdk = .*/sdk = \"$SDK_SHA\"/" Cargo.toml
+          set -euo pipefail
+          mkdir -p "$HOME/.local/horizon-bin/bin"
+          cargo install --locked \
+            --root "$HOME/.local/horizon-bin" \
+            --git https://github.com/horizon-rust/horizon \
+            --rev "$HORIZON_REV" \
+            cargo-horizon-mod
 
-      - name: Cache Horizon SDK (c666da0)
+      - name: Cache pinned Horizon SDK (.horizon/sdk/)
         uses: actions/cache@v4
         with:
           path: .horizon/sdk
-          key: horizon-sdk-c666da0-${{ runner.os }}
+          key: horizon-sdk-${{ runner.os }}-${{ env.HORIZON_REV }}
 
-      - name: Cache Rustup + Cargo Group Target (c666da0)
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.rustup/toolchains
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/horizon-mod/group
-          key: horizon-pickup-c666da0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'src/**') }}
-          restore-keys: |
-            horizon-pickup-c666da0-${{ runner.os }}-
+      - name: Probe Dec 20 Horizon SDK APIs & hooks
+        if: steps.mode.outputs.run_probe == 'true'
+        shell: bash
+        run: |
+          set -uo pipefail
+          OUT="probe.txt"
+          : > "$OUT"
 
-      - name: Build Pick Up Notifier .hmod
-        run: cargo horizon-mod build --wasm
+          log_section() {
+            echo "" | tee -a "$OUT"
+            echo "========================================" | tee -a "$OUT"
+            echo "$1" | tee -a "$OUT"
+            echo "========================================" | tee -a "$OUT"
+          }
 
-      - name: Upload .hmod Package
+          log_section "1. TOOLCHAIN & cargo-horizon-mod --help"
+          rustc --version 2>&1 | tee -a "$OUT"
+          cargo --version 2>&1 | tee -a "$OUT"
+          cargo horizon-mod --version 2>&1 | tee -a "$OUT" || true
+          cargo horizon-mod --help 2>&1 | tee -a "$OUT" || true
+          cargo horizon-mod hooks --help 2>&1 | tee -a "$OUT" || true
+
+          log_section "2. FETCH .horizon/sdk/ FOR ${HORIZON_REV}"
+          if [[ ! -d .horizon/sdk/api ]]; then
+            PROBE_DIR="$RUNNER_TEMP/horizon-probe"
+            rm -rf "$PROBE_DIR"
+            mkdir -p "$PROBE_DIR/src"
+            cp horizon-mod.toml "$PROBE_DIR/horizon-mod.toml"
+            cp Cargo.toml "$PROBE_DIR/Cargo.toml"
+            printf '// temporary probe stub\n' > "$PROBE_DIR/src/lib.rs"
+            (cd "$PROBE_DIR" && cargo horizon-mod check 2>&1) | tee -a "$OUT" || true
+            if [[ -d "$PROBE_DIR/.horizon/sdk" ]]; then
+              mkdir -p .horizon
+              rm -rf .horizon/sdk
+              cp -a "$PROBE_DIR/.horizon/sdk" .horizon/sdk
+              echo "Copied fetched SDK into .horizon/sdk/" | tee -a "$OUT"
+            else
+              echo "cargo horizon-mod check did not populate .horizon/sdk/; checking release assets." | tee -a "$OUT"
+            fi
+          else
+            echo ".horizon/sdk/api already present (from cache)." | tee -a "$OUT"
+          fi
+
+          log_section "3. SDK DIRECTORY TREE (depth 4)"
+          if [[ -d .horizon/sdk ]]; then
+            find .horizon/sdk -maxdepth 4 -not -path '*/target/*' | sort | tee -a "$OUT"
+          else
+            echo "NO .horizon/sdk directory found!" | tee -a "$OUT"
+          fi
+
+          log_section "4. cargo horizon-mod hooks --all"
+          cargo horizon-mod hooks --all 2>&1 | tee -a "$OUT" || cargo horizon-mod hooks 2>&1 | tee -a "$OUT" || true
+
+          log_section "5. HORIZON-MOD-API CRATES & SOURCE FILES"
+          if [[ -d .horizon/sdk ]]; then
+            find .horizon/sdk -maxdepth 7 -name '*.rs' | sort | tee -a "$OUT"
+          fi
+
+          log_section "6. GREP: PICKUP / INVENTORY / XP / ARROW / HUD / TICK / FRAME / RENDER"
+          if [[ -d .horizon/sdk ]]; then
+            grep -rnEi 'pickup|pick_up|collect|take_item|inventory|hud|client_tick|tick|frame|render|draw|xp|experience|orb|arrow|rarity|item_stack|ItemStack' \
+              .horizon/sdk/api 2>&1 | head -n 500 | tee -a "$OUT" || true
+          fi
+
+          log_section "7. GREP: CONFIG / SETTINGS / STORAGE / FILE / CLIPBOARD / MANIFEST"
+          if [[ -d .horizon/sdk ]]; then
+            grep -rnEi 'config|setting|storage|save|load|clipboard_text|ClientHost|HorizonMod|horizon_mod|capabilities|native_corner_shown|corner|alpha|fade' \
+              .horizon/sdk/api 2>&1 | head -n 400 | tee -a "$OUT" || true
+          fi
+
+          log_section "8. PUBLIC SIGNATURES IN horizon-mod-api/src"
+          API_SRC=".horizon/sdk/api/crates/horizon-mod-api/src"
+          if [[ -d "$API_SRC" ]]; then
+            grep -rnE '^\s*pub\s+(fn|trait|struct|enum|type|mod)\b' "$API_SRC" 2>&1 | head -n 400 | tee -a "$OUT" || true
+          fi
+
+          log_section "9. SDK TEMPLATE / DOC / MANIFEST FILES"
+          if [[ -d .horizon/sdk ]]; then
+            find .horizon/sdk -maxdepth 5 \( -name 'horizon-mod.toml' -o -name 'Cargo.toml' -o -name 'sdk.json' -o -name '*.md' \) | sort | tee -a "$OUT"
+            for f in $(find .horizon/sdk -maxdepth 5 -name 'horizon-mod.toml' | sort | head -n 5); do
+              echo "--- $f ---" | tee -a "$OUT"
+              cat "$f" | tee -a "$OUT"
+            done
+          fi
+
+      - name: Upload Dec 20 SDK probe output
+        if: steps.mode.outputs.run_probe == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: pickup-notifier-mod
-          path: target/horizon-mod/*.hmod
+          name: dec20-sdk-probe
+          path: probe.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Run cargo horizon-mod check
+        if: steps.mode.outputs.has_src == 'true' && inputs.probe_only != true
+        run: cargo horizon-mod check
+
+      - name: Run unit tests
+        if: steps.mode.outputs.has_src == 'true' && inputs.probe_only != true
+        run: cargo test
+
+      - name: Run clippy
+        if: steps.mode.outputs.has_src == 'true' && inputs.probe_only != true
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build sandboxed WebAssembly .hmod
+        if: steps.mode.outputs.has_src == 'true' && inputs.probe_only != true
+        run: cargo horizon-mod build --wasm
+
+      - name: Verify packaged .hmod artifact
+        if: steps.mode.outputs.has_src == 'true' && inputs.probe_only != true
+        run: cargo horizon-mod check "target/horizon-mod/${MOD_ID}.hmod"
+
+      - name: Upload .hmod artifact
+        if: steps.mode.outputs.has_src == 'true' && inputs.probe_only != true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.MOD_ID }}-wasm
+          path: target/horizon-mod/${{ env.MOD_ID }}.hmod
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && inputs.probe_only != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built .hmod artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.MOD_ID }}-wasm
+          path: dist
+
+      - name: Prepare versioned .hmod file
+        id: version
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          manifest_version="$(grep -E '^version\s*=' horizon-mod.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ "$tag_version" != "$manifest_version" ]]; then
+            echo "::warning::Tag version ($tag_version) differs from horizon-mod.toml version ($manifest_version); using tag version."
+          fi
+          asset_name="${MOD_ID}-${tag_version}.hmod"
+          mv "dist/${MOD_ID}.hmod" "dist/${asset_name}"
+          echo "asset=dist/${asset_name}" >> "$GITHUB_OUTPUT"
+          echo "version=${tag_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.version.outputs.asset }}
+          generate_release_notes: true
