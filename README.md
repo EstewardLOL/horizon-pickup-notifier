@@ -146,4 +146,3 @@ src/
 ## Credits
 
 - Inspired by **[Pick Up Notifier](https://modrinth.com/mod/pick-up-notifier)** by Fuzs on Modrinth.
-- Also check out **[ShulkerBoxTooltip](https://modrinth.com/mod/shulkerboxtooltip)** on Modrinth.
