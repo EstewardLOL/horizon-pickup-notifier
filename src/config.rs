@@ -927,7 +927,7 @@ mod tests {
 
     #[test]
     fn parses_sections_colors_and_filters() {
-        let raw = r#"
+        let raw = r##"
             [behavior]
             combine_entries = false
             move_duration_secs = 0.35
@@ -953,7 +953,7 @@ mod tests {
             [filters]
             ignore_items = ["cobblestone", "minecraft:dirt", "DIRT"]
             allow_items = ["diamond", "cobblestone"]
-        "#;
+        "##;
         let parsed = Config::from_toml(raw);
         assert!(parsed.warnings.is_empty(), "warnings: {:?}", parsed.warnings);
         let cfg = parsed.config;
