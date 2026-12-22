@@ -1,8 +1,8 @@
 ==> horizon-mod.toml <==
 id = "pickup_notifier"
 name = "Pick Up Notifier"
-version = "2.1.0"
-description = "Shows picked-up items and counts cleanly in the corner."
+version = "3.0.0"
+description = "Clean, customizable pickup notifications for Horizon MC"
 authors = ["ExwrLOL"]
 license = "MIT"
 api = "0.2"
@@ -10,7 +10,7 @@ side = "client"
 capabilities = ["registries"]
 
 [wasm]
-sha512 = "1cbc2f10cd75b82d5062b8ae802f5590b66e002777a932ee474adab3a6a3a7f3fff94f5f4b99d8f1599f5d6c5c2048f8c3a132a5a795ee4ebb47f2c5de607d92"
+sha512 = "581cd977987cac34b7e00dcd1fc9f67cb6d17b9d5d9acd4549edff2babb57c78efdb8d4c48029929fe56cea25f7331da47584b079a2decc040532358e3e47088"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
 
 ==> Cargo.toml <==
@@ -672,12 +672,12 @@ pub fn normalize_item_id(raw: &str) -> String {
 pub fn parse_color(raw: &str) -> Option<u32> {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
-        return (hex.len() == 6)
+        return (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| u32::from_str_radix(hex, 16).ok())
             .flatten();
     }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return (hex.len() == 6)
+        return (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| u32::from_str_radix(hex, 16).ok())
             .flatten();
     }
@@ -880,7 +880,6 @@ fn collect_toml_statements(input: &str) -> Vec<(usize, String)> {
         if clean.is_empty() {
             continue;
         }
-        // Ignore section headers like `[behavior]`, `[display]`, etc.
         if pending.is_none() && clean.starts_with('[') && clean.ends_with(']') {
             continue;
         }
@@ -1022,6 +1021,21 @@ mod tests {
     }
 
     #[test]
+    fn handles_malformed_nan_and_non_ascii_safely() {
+        let raw = r##"
+            scale = NaN
+            max_height_ratio = inf
+            default_color = "#12345ñ"
+            ignore_items = ["unterminated
+        "##;
+        let parsed = Config::from_toml(raw);
+        assert!(!parsed.warnings.is_empty());
+        assert!(parsed.config.scale.is_finite());
+        assert!(parsed.config.max_height_ratio.is_finite());
+        assert_eq!(parsed.config.default_color_rgb, 0xFFFFFF);
+    }
+
+    #[test]
     fn color_parser_accepts_names_and_hex() {
         assert_eq!(parse_color("aqua"), Some(0x55FFFF));
         assert_eq!(parse_color("LIGHT_PURPLE"), Some(0xFF55FF));
@@ -1040,17 +1054,21 @@ pub mod config;
 pub mod tracker;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use mod_api::{
     self, ClientHost, ClientLevelUnloadEvent, ClientTakeItemEntityEvent, ClientTickPostEvent,
-    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, Corner, DrawContext,
-    HostSide, Hooks, Identifier, ItemKey, ItemRarity as ApiRarity, ItemResource, ItemStack,
+    Command, CommandEvent, ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent,
+    ConfigPath, Corner, DrawContext, Flow, Hand, HostSide, Hooks, Identifier, ItemKey,
+    ItemRarity as ApiRarity, ItemResource, ItemStack, RegisterClientCommandsEvent,
     RegisterConfigsEvent, Registrar, RegistrationContext, RenderGuiPostEvent, SettingChangedEvent,
-    SettingSpec, SettingValue,
+    SettingSpec, SettingValue, Text, TextStyle,
 };
 
-use crate::config::{Anchor, CONFIG_FILE_NAME, Config, DisplayAmount, EntryBackground};
+use crate::config::{
+    Anchor, CONFIG_FILE_NAME, Config, DisplayAmount, EntryBackground, MAX_ICON_SIZE, MAX_SCALE,
+    MIN_ICON_SIZE, MIN_SCALE, normalize_item_id,
+};
 use crate::tracker::{
     ItemRarity, NotificationEntry, PickupEvent, PickupKind, PickupTracker, argb,
     rarity_for_item_id,
@@ -1058,6 +1076,7 @@ use crate::tracker::{
 
 /// Must match `id` in `horizon-mod.toml`.
 const MOD_ID: &str = "pickup_notifier";
+const BLACKLIST_DATA_FILE: &str = "blacklist.txt";
 
 const CAT_BEHAVIOR: &str = "pickup_notifier.category.behavior";
 const CAT_DISPLAY: &str = "pickup_notifier.category.display";
@@ -1067,15 +1086,35 @@ const CAT_FILTERS: &str = "pickup_notifier.category.filters";
 #[derive(Default)]
 struct ModState {
     config: Config,
+    toml_ignore_items: Vec<String>,
+    command_blacklist: Vec<String>,
     tracker: PickupTracker,
     /// Single-item snapshots keyed by `NotificationEntry::seq` for glint/dye/trim icons.
     icon_stacks: HashMap<u64, ItemStack>,
     synced_host_settings: bool,
+    loaded_command_blacklist: bool,
     logged_first_render: bool,
     logged_first_draw: bool,
 }
 
 impl ModState {
+    fn rebuild_ignore_items(&mut self) {
+        let mut combined = Vec::with_capacity(
+            self.toml_ignore_items.len() + self.command_blacklist.len(),
+        );
+        for raw in self
+            .toml_ignore_items
+            .iter()
+            .chain(self.command_blacklist.iter())
+        {
+            let norm = normalize_item_id(raw);
+            if !norm.is_empty() && !combined.contains(&norm) {
+                combined.push(norm);
+            }
+        }
+        self.config.ignore_items = combined;
+    }
+
     fn prune_icon_stacks(&mut self) {
         let active: HashSet<u64> = self
             .tracker
@@ -1093,6 +1132,12 @@ pub struct PickUpNotifier {
 }
 
 impl PickUpNotifier {
+    fn lock_state(&self) -> MutexGuard<'_, ModState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn apply_config(&self, file: &ConfigFile) {
         if file.mod_id != MOD_ID || file.kind != ConfigKind::Client {
             return;
@@ -1102,14 +1147,16 @@ impl PickUpNotifier {
             eprintln!("[{MOD_ID}] config warning: {warning}");
         }
         let cfg = parsed.config.clone();
-        if let Ok(mut state) = self.state.lock() {
+        {
+            let mut state = self.lock_state();
+            state.toml_ignore_items = parsed.config.ignore_items.clone();
             if state.synced_host_settings {
-                state.config.ignore_items = parsed.config.ignore_items;
                 state.config.allow_items = parsed.config.allow_items;
                 state.config.disable_in_creative = parsed.config.disable_in_creative;
             } else {
                 state.config = parsed.config;
             }
+            state.rebuild_ignore_items();
         }
         eprintln!(
             "[{MOD_ID}] config loaded: file={} anchor={} bg={} max={} scale={:.2} icons={}",
@@ -1122,10 +1169,47 @@ impl PickUpNotifier {
         );
     }
 
-    fn sync_settings_from_host(&self, host: &dyn ClientHost) {
-        let Ok(mut state) = self.state.lock() else {
+    fn load_command_blacklist(&self, host: &dyn ClientHost) {
+        if host.clock().is_none() {
+            return;
+        }
+        let Ok(path) = ConfigPath::new(BLACKLIST_DATA_FILE) else {
             return;
         };
+        let loaded = match host.data_files().read(&path) {
+            Ok(bytes) => parse_blacklist_text(&String::from_utf8_lossy(&bytes)),
+            Err(_) => Vec::new(),
+        };
+        let count = loaded.len();
+        {
+            let mut state = self.lock_state();
+            state.command_blacklist = loaded;
+            state.loaded_command_blacklist = true;
+            state.rebuild_ignore_items();
+        }
+        if count > 0 {
+            eprintln!("[{MOD_ID}] loaded {count} command-blacklisted item(s)");
+        }
+    }
+
+    fn save_command_blacklist(&self, host: &dyn ClientHost, items: &[String]) -> Result<(), String> {
+        let path = ConfigPath::new(BLACKLIST_DATA_FILE)
+            .map_err(|err| format!("invalid blacklist path: {err:?}"))?;
+        let text = format_blacklist_text(items);
+        host.data_files()
+            .write(&path, text.as_bytes())
+            .map_err(|err| format!("failed to save blacklist: {err:?}"))
+    }
+
+    fn sync_settings_from_host(&self, host: &dyn ClientHost) {
+        // `setting_*` readers carry `#[access(WorldOnly)]` in the Dec 20 SDK and trap if called
+        // on the title screen or outside a loaded world. `host.clock()` is `#[access(ClientSetup)]`
+        // and returns `Some(...)` only while a client world is active.
+        if host.clock().is_none() {
+            return;
+        }
+
+        let mut state = self.lock_state();
         let cfg = &mut state.config;
 
         if let Some(v) = host.setting_bool("combine_entries") {
@@ -1134,13 +1218,19 @@ impl PickUpNotifier {
         if let Some(v) = host.setting_bool("add_experience_values") {
             cfg.add_experience_values = v;
         }
-        if let Some(v) = host.setting_f64("display_time_secs") {
+        if let Some(v) = host.setting_f64("display_time_secs")
+            && v.is_finite()
+        {
             cfg.display_time_secs = v as f32;
         }
-        if let Some(v) = host.setting_f64("fade_duration_secs") {
+        if let Some(v) = host.setting_f64("fade_duration_secs")
+            && v.is_finite()
+        {
             cfg.fade_duration_secs = v as f32;
         }
-        if let Some(v) = host.setting_f64("move_duration_secs") {
+        if let Some(v) = host.setting_f64("move_duration_secs")
+            && v.is_finite()
+        {
             cfg.move_duration_secs = v as f32;
         }
         if let Some(v) = host.setting_bool("move_out_of_screen") {
@@ -1149,10 +1239,14 @@ impl PickUpNotifier {
         if let Some(v) = host.setting_bool("fade_away") {
             cfg.fade_away = v;
         }
-        if let Some(v) = host.setting_f64("max_entries") {
-            cfg.max_entries = v.round().max(1.0) as usize;
+        if let Some(v) = host.setting_f64("max_entries")
+            && v.is_finite()
+        {
+            cfg.max_entries = v.round().clamp(1.0, 30.0) as usize;
         }
-        if let Some(v) = host.setting_f64("max_height_ratio") {
+        if let Some(v) = host.setting_f64("max_height_ratio")
+            && v.is_finite()
+        {
             cfg.max_height_ratio = v as f32;
         }
         if let Some(v) = host.setting_bool("hide_under_debug") {
@@ -1162,22 +1256,32 @@ impl PickUpNotifier {
         if let Some(idx) = host.setting_choice("anchor") {
             cfg.anchor = anchor_from_index(idx);
         }
-        if let Some(v) = host.setting_f64("offset_x") {
-            cfg.offset_x = v.round() as i32;
+        if let Some(v) = host.setting_f64("offset_x")
+            && v.is_finite()
+        {
+            cfg.offset_x = v.round().clamp(-1000.0, 1000.0) as i32;
         }
-        if let Some(v) = host.setting_f64("offset_y") {
-            cfg.offset_y = v.round() as i32;
+        if let Some(v) = host.setting_f64("offset_y")
+            && v.is_finite()
+        {
+            cfg.offset_y = v.round().clamp(-1000.0, 1000.0) as i32;
         }
-        if let Some(v) = host.setting_f64("scale") {
+        if let Some(v) = host.setting_f64("scale")
+            && v.is_finite()
+        {
             cfg.scale = v as f32;
         }
-        if let Some(v) = host.setting_f64("row_spacing") {
-            cfg.row_spacing = v.round() as i32;
+        if let Some(v) = host.setting_f64("row_spacing")
+            && v.is_finite()
+        {
+            cfg.row_spacing = v.round().clamp(0.0, 24.0) as i32;
         }
         if let Some(v) = host.setting_bool("draw_icons") {
             cfg.draw_icons = v;
         }
-        if let Some(v) = host.setting_f64("icon_size") {
+        if let Some(v) = host.setting_f64("icon_size")
+            && v.is_finite()
+        {
             cfg.icon_size = v as f32;
         }
         if let Some(v) = host.setting_bool("display_item_name") {
@@ -1196,7 +1300,9 @@ impl PickUpNotifier {
         if let Some(idx) = host.setting_choice("entry_background") {
             cfg.entry_background = background_from_index(idx);
         }
-        if let Some(v) = host.setting_f64("background_opacity") {
+        if let Some(v) = host.setting_f64("background_opacity")
+            && v.is_finite()
+        {
             cfg.background_opacity = v as f32;
         }
         if let Some(v) = host.setting_bool("text_shadow") {
@@ -1223,38 +1329,317 @@ impl PickUpNotifier {
         }
 
         state.config = state.config.normalized();
+        state.rebuild_ignore_items();
         state.synced_host_settings = true;
     }
 
     fn record_pickup(&self, pickup: PickupEvent, icon_stack: Option<ItemStack>, source: &str) {
-        if let Ok(mut state) = self.state.lock() {
-            let config = state.config.clone();
-            let has_stack = icon_stack.is_some();
-            let recorded = state.tracker.record(pickup.clone(), &config);
-            if recorded
-                && let Some(stack) = icon_stack
-                && let Some(latest_seq) = state
-                    .tracker
-                    .visible_entries(config.anchor)
-                    .into_iter()
-                    .map(|entry| entry.seq)
-                    .max()
-            {
-                state.icon_stacks.insert(latest_seq, stack);
+        let mut state = self.lock_state();
+        let config = state.config.clone();
+        let has_stack = icon_stack.is_some();
+        let recorded = state.tracker.record(pickup.clone(), &config);
+        if recorded
+            && let Some(stack) = icon_stack
+            && let Some(latest_seq) = state
+                .tracker
+                .visible_entries(config.anchor)
+                .into_iter()
+                .map(|entry| entry.seq)
+                .max()
+        {
+            state.icon_stacks.insert(latest_seq, stack);
+        }
+        if recorded {
+            state.prune_icon_stacks();
+        }
+        eprintln!(
+            "[{MOD_ID}] pickup ({source}): id={:?} name={} x{} stack={} -> recorded={recorded} active={}",
+            pickup.kind.item_id(),
+            pickup.kind.display_name(),
+            pickup.count,
+            has_stack,
+            state.tracker.len()
+        );
+    }
+
+    fn handle_blacklist_command(&self, host: &mut dyn ClientHost, cmd: PunCommand) {
+        if !self.lock_state().loaded_command_blacklist {
+            self.load_command_blacklist(host);
+        }
+
+        match cmd {
+            PunCommand::Help => {
+                send_chat(
+                    host,
+                    "yellow",
+                    "Usage: /pun blacklist <add|remove|list|clear> [item_id|held]",
+                );
             }
-            if recorded {
-                state.prune_icon_stacks();
+            PunCommand::BlacklistAdd(target) => {
+                let item_id = match resolve_command_item(host, &target) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        send_chat(host, "red", msg);
+                        return;
+                    }
+                };
+                let (updated_list, already_present) = {
+                    let mut state = self.lock_state();
+                    if state.command_blacklist.contains(&item_id) {
+                        (None, true)
+                    } else {
+                        state.command_blacklist.push(item_id.clone());
+                        state.rebuild_ignore_items();
+                        (Some(state.command_blacklist.clone()), false)
+                    }
+                };
+                if already_present {
+                    send_chat(
+                        host,
+                        "yellow",
+                        &format!("{item_id} is already in your blacklist."),
+                    );
+                    return;
+                }
+                if let Some(list) = updated_list {
+                    if let Err(err) = self.save_command_blacklist(host, &list) {
+                        send_chat(host, "red", &format!("Added {item_id}, but {err}"));
+                    } else {
+                        send_chat(
+                            host,
+                            "green",
+                            &format!("Blacklisted {item_id} ({} total).", list.len()),
+                        );
+                    }
+                }
             }
-            eprintln!(
-                "[{MOD_ID}] pickup ({source}): id={:?} name={} x{} stack={} -> recorded={recorded} active={}",
-                pickup.kind.item_id(),
-                pickup.kind.display_name(),
-                pickup.count,
-                has_stack,
-                state.tracker.len()
-            );
+            PunCommand::BlacklistRemove(target) => {
+                let item_id = match resolve_command_item(host, &target) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        send_chat(host, "red", msg);
+                        return;
+                    }
+                };
+                let (updated_list, removed, in_toml) = {
+                    let mut state = self.lock_state();
+                    let before = state.command_blacklist.len();
+                    state.command_blacklist.retain(|entry| entry != &item_id);
+                    let removed = state.command_blacklist.len() < before;
+                    if removed {
+                        state.rebuild_ignore_items();
+                    }
+                    let in_toml = state.toml_ignore_items.contains(&item_id);
+                    (
+                        removed.then(|| state.command_blacklist.clone()),
+                        removed,
+                        in_toml,
+                    )
+                };
+                if !removed {
+                    if in_toml {
+                        send_chat(
+                            host,
+                            "yellow",
+                            &format!(
+                                "{item_id} is ignored by pickup_notifier-client.toml (remove it from ignore_items there)."
+                            ),
+                        );
+                    } else {
+                        send_chat(host, "yellow", &format!("{item_id} is not blacklisted."));
+                    }
+                    return;
+                }
+                if let Some(list) = updated_list {
+                    if let Err(err) = self.save_command_blacklist(host, &list) {
+                        send_chat(host, "red", &format!("Removed {item_id}, but {err}"));
+                    } else if in_toml {
+                        send_chat(
+                            host,
+                            "yellow",
+                            &format!(
+                                "Removed {item_id} from command blacklist, but it is still in pickup_notifier-client.toml."
+                            ),
+                        );
+                    } else {
+                        send_chat(
+                            host,
+                            "green",
+                            &format!("Unblacklisted {item_id} ({} remaining).", list.len()),
+                        );
+                    }
+                }
+            }
+            PunCommand::BlacklistList => {
+                let (cmd_list, toml_list) = {
+                    let state = self.lock_state();
+                    (
+                        state.command_blacklist.clone(),
+                        state.toml_ignore_items.clone(),
+                    )
+                };
+                if cmd_list.is_empty() && toml_list.is_empty() {
+                    send_chat(host, "gray", "Blacklist is empty.");
+                    return;
+                }
+                if !cmd_list.is_empty() {
+                    send_chat(
+                        host,
+                        "aqua",
+                        &format!("Blacklisted ({}): {}", cmd_list.len(), cmd_list.join(", ")),
+                    );
+                }
+                if !toml_list.is_empty() {
+                    send_chat(
+                        host,
+                        "gray",
+                        &format!("Config ignore_items ({}): {}", toml_list.len(), toml_list.join(", ")),
+                    );
+                }
+            }
+            PunCommand::BlacklistClear => {
+                let (cleared, toml_count) = {
+                    let mut state = self.lock_state();
+                    let count = state.command_blacklist.len();
+                    state.command_blacklist.clear();
+                    state.rebuild_ignore_items();
+                    (count, state.toml_ignore_items.len())
+                };
+                if let Err(err) = self.save_command_blacklist(host, &[]) {
+                    send_chat(host, "red", &format!("Cleared in memory, but {err}"));
+                    return;
+                }
+                if cleared == 0 {
+                    send_chat(host, "yellow", "Command blacklist is already empty.");
+                } else if toml_count > 0 {
+                    send_chat(
+                        host,
+                        "green",
+                        &format!(
+                            "Cleared {cleared} command-blacklisted item(s) ({toml_count} from config still active)."
+                        ),
+                    );
+                } else {
+                    send_chat(
+                        host,
+                        "green",
+                        &format!("Cleared {cleared} blacklisted item(s)."),
+                    );
+                }
+            }
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PunCommand {
+    Help,
+    BlacklistAdd(String),
+    BlacklistRemove(String),
+    BlacklistList,
+    BlacklistClear,
+}
+
+fn parse_pun_command(raw_command: &str) -> Option<PunCommand> {
+    let trimmed = raw_command.trim().trim_start_matches('/');
+    let mut parts = trimmed.split_whitespace();
+    let root = parts.next()?.to_ascii_lowercase();
+    if root != "pun" && root != "pickupnotifier" {
+        return None;
+    }
+
+    let Some(group) = parts.next() else {
+        return Some(PunCommand::Help);
+    };
+    if !group.eq_ignore_ascii_case("blacklist") && !group.eq_ignore_ascii_case("bl") {
+        return Some(PunCommand::Help);
+    }
+
+    let Some(action) = parts.next() else {
+        return Some(PunCommand::BlacklistList);
+    };
+    match action.to_ascii_lowercase().as_str() {
+        "add" => match parts.next() {
+            Some(arg) if parts.next().is_none() => Some(PunCommand::BlacklistAdd(arg.to_string())),
+            _ => Some(PunCommand::Help),
+        },
+        "remove" | "del" | "rm" => match parts.next() {
+            Some(arg) if parts.next().is_none() => {
+                Some(PunCommand::BlacklistRemove(arg.to_string()))
+            }
+            _ => Some(PunCommand::Help),
+        },
+        "list" | "ls" if parts.next().is_none() => Some(PunCommand::BlacklistList),
+        "clear" if parts.next().is_none() => Some(PunCommand::BlacklistClear),
+        _ => Some(PunCommand::Help),
+    }
+}
+
+fn resolve_command_item(host: &dyn ClientHost, raw_arg: &str) -> Result<String, &'static str> {
+    if raw_arg.eq_ignore_ascii_case("held") || raw_arg.eq_ignore_ascii_case("hand") {
+        let stack = host
+            .local_held_stack(Hand::Main)
+            .or_else(|| host.local_held_stack(Hand::Off))
+            .ok_or("Hold an item in your hand, or pass an item id.")?;
+        let id = normalize_item_id(&stack.item().id(host));
+        if id.is_empty() {
+            return Err("Could not read the held item's ID.");
+        }
+        return Ok(id);
+    }
+    let norm = normalize_item_id(raw_arg);
+    if norm.is_empty() || Identifier::parse(&norm).is_err() {
+        return Err("Invalid item ID (expected e.g. `cobblestone`, `minecraft:dirt`, or `held`).");
+    }
+    Ok(norm)
+}
+
+fn send_chat(host: &mut dyn ClientHost, body_color: &str, message: &str) {
+    let prefix = Text::literal("[Pick Up Notifier] ").with_style(TextStyle {
+        color: Some("gold".to_string()),
+        ..Default::default()
+    });
+    let body = Text::literal(message).with_style(TextStyle {
+        color: Some(body_color.to_string()),
+        ..Default::default()
+    });
+    let _ = host.chat_line(prefix.append(body));
+}
+
+fn parse_blacklist_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let norm = normalize_item_id(line);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn format_blacklist_text(items: &[String]) -> String {
+    let mut out = String::new();
+    for item in items {
+        let norm = normalize_item_id(item);
+        if !norm.is_empty() {
+            out.push_str(&norm);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn client_command(usage: &str) -> Command {
+    let mut cmd = Command::new(usage);
+    cmd.aliases = vec!["pickupnotifier".to_string()];
+    cmd
+}
+
+fn positive_amount(amount: i32, fallback: u32) -> u32 {
+    u32::try_from(amount)
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or(fallback.max(1))
 }
 
 fn anchor_from_index(idx: u32) -> Anchor {
@@ -1382,28 +1767,23 @@ fn item_pickup_from_entity(
         && let Some(stack) = item_entity.stack(host)
     {
         let item_id = stack.item().id(host);
-        let count = if event.amount > 0 {
-            event.amount.unsigned_abs()
-        } else {
-            stack.count().max(1)
-        };
-        let resource = ItemResource::of(&stack);
-        let rarity = map_api_rarity(resource.rarity(host), &item_id);
-        let custom_name = stack.display_name_plain(host);
-        let icon_stack = resource.to_stack(1);
-        return (
-            Some(PickupEvent::new(
-                PickupKind::item(&item_id, custom_name.as_deref(), rarity),
-                count,
-            )),
-            icon_stack,
-            "item_stack",
-        );
+        if !item_id.trim().is_empty() {
+            let count = positive_amount(event.amount, stack.count());
+            let resource = ItemResource::of(&stack);
+            let rarity = map_api_rarity(resource.rarity(host), &item_id);
+            let custom_name = stack.display_name_plain(host);
+            let icon_stack = resource.to_stack(1);
+            return (
+                Some(PickupEvent::new(
+                    PickupKind::item(&item_id, custom_name.as_deref(), rarity),
+                    count,
+                )),
+                icon_stack,
+                "item_stack",
+            );
+        }
     }
 
-    // Fallback when Horizon's client does not expose `ItemEntityRef::stack` directly:
-    // resolve the real registry ID from the entity's display name so icons, rarity colors,
-    // filters, and per-item merging all stay accurate.
     let raw_name = event
         .collected
         .name(host)
@@ -1413,7 +1793,7 @@ fn item_pickup_from_entity(
     let resolved_id = resolve_item_id_from_name(host, trimmed_name);
     let rarity = rarity_for_item_id(&resolved_id);
     let display_name = (!trimmed_name.is_empty()).then_some(trimmed_name);
-    let count = event.amount.max(1).unsigned_abs();
+    let count = positive_amount(event.amount, 1);
     let source = if resolved_id.starts_with("pickup_unknown:") {
         "name_unknown"
     } else {
@@ -1777,11 +2157,48 @@ impl Hooks for PickUpNotifier {
         );
     }
 
+    fn register_client_commands(
+        &self,
+        _host: &mut dyn ClientHost,
+        event: &mut RegisterClientCommandsEvent<'_>,
+    ) {
+        event.commands.push(client_command("pun blacklist list"));
+        event.commands.push(client_command("pun blacklist clear"));
+        event.commands.push(client_command("pun blacklist add held"));
+        event
+            .commands
+            .push(client_command("pun blacklist add <item:word>"));
+        event
+            .commands
+            .push(client_command("pun blacklist remove held"));
+        event
+            .commands
+            .push(client_command("pun blacklist remove <item:word>"));
+    }
+
+    fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+        let Some(cmd) = parse_pun_command(event.command) else {
+            return Flow::Continue;
+        };
+        if host.clock().is_none() {
+            return Flow::Continue;
+        }
+        self.handle_blacklist_command(host, cmd);
+        event.cancelled = true;
+        Flow::Stop
+    }
+
     fn setting_changed(&self, host: &mut dyn ClientHost, event: &mut SettingChangedEvent<'_>) {
         if event.mod_id != MOD_ID {
             return;
         }
-        self.sync_settings_from_host(host);
+        if host.clock().is_some() {
+            self.sync_settings_from_host(host);
+        } else {
+            // Outside a world (e.g. Title Screen Options), defer `WorldOnly` setting reads
+            // until the first in-world tick so Horizon never traps on `WorldOnly` access.
+            self.lock_state().synced_host_settings = false;
+        }
         eprintln!("[{MOD_ID}] setting updated: `{}`", event.key);
     }
 
@@ -1792,7 +2209,7 @@ impl Hooks for PickUpNotifier {
             &Config::default_toml(),
         ));
         eprintln!(
-            "[{MOD_ID}] init: registered client config `{CONFIG_FILE_NAME}` (hooks: register, setting_changed, client_take_item_entity, client_tick_post, render_gui_post)"
+            "[{MOD_ID}] init: registered client config `{CONFIG_FILE_NAME}` (hooks: register, register_client_commands, command, setting_changed, client_take_item_entity, client_tick_post, render_gui_post)"
         );
     }
 
@@ -1809,6 +2226,13 @@ impl Hooks for PickUpNotifier {
         host: &mut dyn ClientHost,
         event: &mut ClientTakeItemEntityEvent,
     ) {
+        if host.clock().is_none() {
+            return;
+        }
+        if !self.lock_state().loaded_command_blacklist {
+            self.load_command_blacklist(host);
+        }
+
         let Some(entity_type) = event.collected.kind(host) else {
             let (maybe_pickup, icon_stack, source) = item_pickup_from_entity(host, event);
             if let Some(pickup) = maybe_pickup {
@@ -1825,7 +2249,7 @@ impl Hooks for PickUpNotifier {
         let (maybe_pickup, icon_stack, source) = match type_path {
             "item" => item_pickup_from_entity(host, event),
             "experience_orb" => {
-                let amount = event.amount.max(1).unsigned_abs();
+                let amount = positive_amount(event.amount, 1);
                 (
                     Some(PickupEvent::new(PickupKind::Xp, amount)),
                     None,
@@ -1833,7 +2257,7 @@ impl Hooks for PickUpNotifier {
                 )
             }
             "arrow" | "spectral_arrow" | "trident" => {
-                let count = event.amount.max(1).unsigned_abs();
+                let count = positive_amount(event.amount, 1);
                 (
                     Some(PickupEvent::new(PickupKind::arrow(&type_id, None), count)),
                     None,
@@ -1849,17 +2273,26 @@ impl Hooks for PickUpNotifier {
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
-        let needs_sync = self
-            .state
-            .lock()
-            .is_ok_and(|state| !state.synced_host_settings);
-        if needs_sync {
+        // `client_tick_post` also fires on the title screen; never call `#[access(WorldOnly)]`
+        // setting/data readers until `host.clock().is_some()` confirms a client world is loaded.
+        if host.clock().is_none() {
+            return;
+        }
+
+        let (needs_settings, needs_blacklist) = {
+            let state = self.lock_state();
+            (!state.synced_host_settings, !state.loaded_command_blacklist)
+        };
+        if needs_settings {
             self.sync_settings_from_host(host);
         }
-        if let Ok(mut state) = self.state.lock() {
-            state.tracker.tick();
-            state.prune_icon_stacks();
+        if needs_blacklist {
+            self.load_command_blacklist(host);
         }
+
+        let mut state = self.lock_state();
+        state.tracker.tick();
+        state.prune_icon_stacks();
     }
 
     fn client_level_unload(
@@ -1867,13 +2300,16 @@ impl Hooks for PickUpNotifier {
         _host: &mut dyn ClientHost,
         _event: &mut ClientLevelUnloadEvent<'_>,
     ) {
-        if let Ok(mut state) = self.state.lock() {
-            state.tracker.clear();
-            state.icon_stacks.clear();
-        }
+        let mut state = self.lock_state();
+        state.tracker.clear();
+        state.icon_stacks.clear();
     }
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        if host.clock().is_none() {
+            return;
+        }
+
         let (config, entries, icon_stacks, should_log_render, should_log_draw): (
             Config,
             Vec<NotificationEntry>,
@@ -1881,9 +2317,7 @@ impl Hooks for PickUpNotifier {
             bool,
             bool,
         ) = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
+            let mut state = self.lock_state();
             let log_render = !state.logged_first_render;
             if log_render {
                 state.logged_first_render = true;
@@ -1918,8 +2352,6 @@ impl Hooks for PickUpNotifier {
             return;
         }
 
-        // `native_corner_shown(corner)` returns `true` when F3 leaves that corner FREE,
-        // and `false` when F3 is actively occupying it.
         if config.hide_under_debug && !host.native_corner_shown(to_api_corner(config.anchor)) {
             return;
         }
@@ -1981,7 +2413,11 @@ fn draw_notifications(
         return;
     }
 
-    let scale = config.scale;
+    let scale = if config.scale.is_finite() {
+        config.scale.clamp(MIN_SCALE, MAX_SCALE)
+    } else {
+        1.0
+    };
     let has_bg = config.entry_background != EntryBackground::None;
     let pad_x = if has_bg { 4.0 * scale } else { 1.0 * scale };
     let pad_y = if has_bg { 2.0 * scale } else { 1.0 * scale };
@@ -1991,19 +2427,25 @@ fn draw_notifications(
         0.0
     };
     let icon_size = if config.draw_icons {
-        config.icon_size * scale
+        let base_icon = if config.icon_size.is_finite() {
+            config.icon_size.clamp(MIN_ICON_SIZE, MAX_ICON_SIZE)
+        } else {
+            12.0
+        };
+        base_icon * scale
     } else {
         0.0
     };
     let icon_gap = 4.0 * scale;
     let text_h = 8.0 * scale;
     let row_h = icon_size.max(text_h) + pad_y * 2.0;
-    let row_gap = config.row_spacing as f32 * scale;
+    let row_gap = (config.row_spacing.clamp(0, 24) as f32) * scale;
+    let step_y = (row_h + row_gap).max(1.0);
 
-    let max_h = (gui_h * config.max_height_ratio).max(row_h);
-    let max_rows = (((max_h + row_gap) / (row_h + row_gap)).floor() as usize)
+    let max_h = (gui_h * config.max_height_ratio.clamp(0.1, 1.0)).max(row_h);
+    let max_rows = (((max_h + row_gap) / step_y).floor() as usize)
         .max(1)
-        .min(config.max_entries);
+        .min(config.max_entries.max(1));
     let visible: &[NotificationEntry] = if entries.len() > max_rows {
         if config.anchor.is_bottom() {
             &entries[entries.len() - max_rows..]
@@ -2025,18 +2467,23 @@ fn draw_notifications(
 
     for entry in visible {
         let alpha = entry.alpha(config.fade_away);
-        if alpha <= 0.01 {
-            y += (row_h + row_gap).round();
+        if !alpha.is_finite() || alpha <= 0.01 {
+            y += step_y.round();
             continue;
         }
 
         let icon = resolve_icon(host, config, entry, icon_stacks);
         let has_icon = !matches!(icon, ResolvedIcon::None);
         let label = entry.formatted_label(config);
-        let text_w = if label.is_empty() {
+        let raw_text_w = if label.is_empty() {
             0.0
         } else {
-            draw.text_width(&label) * scale
+            draw.text_width(&label)
+        };
+        let text_w = if raw_text_w.is_finite() && raw_text_w > 0.0 {
+            raw_text_w * scale
+        } else {
+            0.0
         };
         let content_w = match (has_icon, !label.is_empty()) {
             (true, true) => icon_size + icon_gap + text_w,
@@ -2044,8 +2491,8 @@ fn draw_notifications(
             (false, true) => text_w,
             (false, false) => 0.0,
         };
-        if content_w <= 0.0 {
-            y += (row_h + row_gap).round();
+        if !content_w.is_finite() || content_w <= 0.0 {
+            y += step_y.round();
             continue;
         }
 
@@ -2063,21 +2510,24 @@ fn draw_notifications(
         } else {
             base_x - slide * slide_distance
         };
+        if !x.is_finite() || !y.is_finite() {
+            y += step_y.round();
+            continue;
+        }
 
         let text_rgb = entry.kind.text_color_rgb(config);
+        let bg_opacity = if config.background_opacity.is_finite() {
+            config.background_opacity.clamp(0.0, 1.0)
+        } else {
+            0.45
+        };
         match config.entry_background {
             EntryBackground::None => {}
             EntryBackground::Chat => {
-                draw.fill(
-                    [x, y, box_w, row_h],
-                    argb(0x000000, alpha * config.background_opacity),
-                );
+                draw.fill([x, y, box_w, row_h], argb(0x000000, alpha * bg_opacity));
             }
             EntryBackground::Pill => {
-                draw.fill(
-                    [x, y, box_w, row_h],
-                    argb(0x080808, alpha * config.background_opacity),
-                );
+                draw.fill([x, y, box_w, row_h], argb(0x080808, alpha * bg_opacity));
                 let accent_x = if config.anchor.is_right() {
                     x + box_w - accent_w
                 } else {
@@ -2116,7 +2566,7 @@ fn draw_notifications(
                 ResolvedIcon::None => {}
                 ResolvedIcon::XpOrb => {
                     let orb_pad = 2.0 * scale;
-                    let orb_size = (icon_size - orb_pad * 2.0).max(2.0);
+                    let orb_size = (icon_size - orb_pad * 2.0).clamp(2.0, icon_size.max(2.0));
                     draw.fill_gradient(
                         [draw_icon_x + orb_pad, icon_y + orb_pad, orb_size, orb_size],
                         argb(0xE8FF66, alpha),
@@ -2159,7 +2609,7 @@ fn draw_notifications(
             }
         }
 
-        y += (row_h + row_gap).round();
+        y += step_y.round();
     }
 }
 
@@ -2178,6 +2628,51 @@ mod tests {
         assert_eq!(
             slug_from_display_name("Iron-Horse Armor"),
             "iron_horse_armor"
+        );
+    }
+
+    #[test]
+    fn positive_amount_handles_zero_negative_and_min() {
+        assert_eq!(positive_amount(5, 1), 5);
+        assert_eq!(positive_amount(0, 7), 7);
+        assert_eq!(positive_amount(-3, 4), 4);
+        assert_eq!(positive_amount(i32::MIN, 0), 1);
+    }
+
+    #[test]
+    fn parses_pun_and_pickupnotifier_commands() {
+        assert_eq!(parse_pun_command("punch someone"), None);
+        assert_eq!(parse_pun_command("pun"), Some(PunCommand::Help));
+        assert_eq!(
+            parse_pun_command("/pun blacklist add cobblestone"),
+            Some(PunCommand::BlacklistAdd("cobblestone".to_string()))
+        );
+        assert_eq!(
+            parse_pun_command("pickupnotifier bl add held"),
+            Some(PunCommand::BlacklistAdd("held".to_string()))
+        );
+        assert_eq!(
+            parse_pun_command("pun blacklist remove minecraft:dirt"),
+            Some(PunCommand::BlacklistRemove("minecraft:dirt".to_string()))
+        );
+        assert_eq!(
+            parse_pun_command("pun blacklist list"),
+            Some(PunCommand::BlacklistList)
+        );
+        assert_eq!(
+            parse_pun_command("pun blacklist clear"),
+            Some(PunCommand::BlacklistClear)
+        );
+    }
+
+    #[test]
+    fn blacklist_text_round_trips_and_deduplicates() {
+        let raw = "cobblestone\n\nminecraft:dirt\nDIRT\n";
+        let parsed = parse_blacklist_text(raw);
+        assert_eq!(parsed, vec!["minecraft:cobblestone", "minecraft:dirt"]);
+        assert_eq!(
+            format_blacklist_text(&parsed),
+            "minecraft:cobblestone\nminecraft:dirt\n"
         );
     }
 }
@@ -2322,9 +2817,14 @@ impl PickupKind {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| prettify_item_id(&norm_id));
+        let final_name = if name.is_empty() {
+            "Item".to_string()
+        } else {
+            name
+        };
         Self::Item {
             id: norm_id,
-            display_name: name,
+            display_name: final_name,
             rarity,
         }
     }
@@ -2337,18 +2837,29 @@ impl PickupKind {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| prettify_item_id(&norm_id));
+        let final_name = if name.is_empty() {
+            "Arrow".to_string()
+        } else {
+            name
+        };
         Self::Arrow {
             id: norm_id,
-            display_name: name,
+            display_name: final_name,
         }
     }
 
     /// Stable key used when merging repeated pickups.
+    /// Includes both normalized ID and lowercase display name so distinct fallback
+    /// or custom-named items can never collide and merge together.
     pub fn merge_key(&self) -> String {
         match self {
-            Self::Item { id, .. } => format!("item:{id}"),
+            Self::Item {
+                id, display_name, ..
+            } => format!("item:{id}:{}", display_name.trim().to_ascii_lowercase()),
             Self::Xp => "xp".to_string(),
-            Self::Arrow { id, .. } => format!("arrow:{id}"),
+            Self::Arrow { id, display_name } => {
+                format!("arrow:{id}:{}", display_name.trim().to_ascii_lowercase())
+            }
         }
     }
 
@@ -2412,25 +2923,29 @@ pub struct NotificationEntry {
     pub fade_duration_secs: f32,
 }
 
+fn safe_non_neg(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
 impl NotificationEntry {
     /// Total lifetime in seconds (hold + exit duration).
     pub fn total_lifetime_secs(&self) -> f32 {
-        self.display_time_secs.max(0.0) + self.fade_duration_secs.max(0.0)
+        safe_non_neg(self.display_time_secs) + safe_non_neg(self.fade_duration_secs)
     }
 
     /// Whether this entry has finished exiting.
     pub fn is_expired(&self) -> bool {
-        self.age_secs >= self.total_lifetime_secs()
+        !self.age_secs.is_finite() || self.age_secs >= self.total_lifetime_secs()
     }
 
     /// Opacity multiplier in `0.0..=1.0` covering fade-in, hold, and fade-out.
     pub fn alpha(&self, fade_away: bool) -> f32 {
         let total = self.total_lifetime_secs();
-        if total <= 0.0 || self.age_secs >= total {
+        if total <= 0.0 || !self.age_secs.is_finite() || self.age_secs >= total {
             return 0.0;
         }
-        let age = self.age_secs.max(0.0);
-        let hold = self.display_time_secs.max(0.0);
+        let age = safe_non_neg(self.age_secs);
+        let hold = safe_non_neg(self.display_time_secs);
         let fade_in = FADE_IN_SECS.min(hold * 0.5);
         if fade_in > 0.0 && age < fade_in {
             return (age / fade_in).clamp(0.0, 1.0);
@@ -2438,7 +2953,7 @@ impl NotificationEntry {
         if age <= hold || !fade_away {
             return 1.0;
         }
-        let fade_out = self.fade_duration_secs.max(0.0);
+        let fade_out = safe_non_neg(self.fade_duration_secs);
         if fade_out <= 0.0 {
             return 0.0;
         }
@@ -2447,19 +2962,20 @@ impl NotificationEntry {
 
     /// Horizontal off-screen slide factor: `0.0` at rest, `1.0` fully off the anchored edge.
     pub fn slide_offset_ratio(&self, move_duration_secs: f32, move_out_of_screen: bool) -> f32 {
-        let age = self.age_secs.max(0.0);
-        let hold = self.display_time_secs.max(0.0);
-        let move_in = move_duration_secs.max(0.0).min(hold * 0.5);
+        if !self.age_secs.is_finite() {
+            return 0.0;
+        }
+        let age = safe_non_neg(self.age_secs);
+        let hold = safe_non_neg(self.display_time_secs);
+        let move_in = safe_non_neg(move_duration_secs).min(hold * 0.5);
         if move_in > 0.0 && age < move_in {
             let t = (age / move_in).clamp(0.0, 1.0);
-            // Smooth ease-out cubic: slides in quickly and settles gently.
             return (1.0 - t).powi(3);
         }
         if move_out_of_screen && age > hold {
-            let exit_dur = self.fade_duration_secs.max(0.0);
+            let exit_dur = safe_non_neg(self.fade_duration_secs);
             if exit_dur > 0.0 {
                 let t = ((age - hold) / exit_dur).clamp(0.0, 1.0);
-                // Smooth ease-in quadratic: accelerates off the edge.
                 return t * t;
             }
         }
@@ -2531,6 +3047,7 @@ impl PickupTracker {
 
     /// Record a pickup event according to `config`. Returns `true` if displayed/merged.
     pub fn record(&mut self, event: PickupEvent, config: &Config) -> bool {
+        self.entries.retain(|entry| !entry.is_expired());
         if event.count == 0 {
             return false;
         }
@@ -2567,7 +3084,6 @@ impl PickupTracker {
                 existing.seq = seq;
                 existing.display_time_secs = cfg.display_time_secs;
                 existing.fade_duration_secs = cfg.fade_duration_secs;
-                // Keep already-visible entries settled instead of re-sliding from off-screen.
                 let settled_age = FADE_IN_SECS
                     .max(cfg.move_duration_secs)
                     .min(cfg.display_time_secs * 0.5);
@@ -2663,13 +3179,52 @@ pub fn prettify_item_id(id: &str) -> String {
 
 /// Pack an RGB hex color and `0.0..=1.0` alpha multiplier into `0xAARRGGBB`.
 pub fn argb(rgb: u32, alpha: f32) -> u32 {
-    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let safe = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let a = (safe * 255.0).round() as u32;
     (a << 24) | (rgb & 0x00FF_FFFF)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_merges_distinct_items_even_with_fallback_ids() {
+        let cfg = Config::default();
+        let mut tracker = PickupTracker::new();
+
+        tracker.record(
+            PickupEvent::new(
+                PickupKind::item("minecraft:item", Some("Ender Pearl"), ItemRarity::Common),
+                1,
+            ),
+            &cfg,
+        );
+        tracker.record(
+            PickupEvent::new(
+                PickupKind::item("minecraft:item", Some("Dirt"), ItemRarity::Common),
+                3,
+            ),
+            &cfg,
+        );
+        tracker.record(
+            PickupEvent::new(
+                PickupKind::item(
+                    "pickup_unknown:ender_pearl",
+                    Some("Ender Pearl"),
+                    ItemRarity::Common,
+                ),
+                1,
+            ),
+            &cfg,
+        );
+
+        assert_eq!(tracker.len(), 3);
+    }
 
     #[test]
     fn merges_repeated_items_and_keeps_settled() {
@@ -2752,38 +3307,56 @@ mod tests {
         let mut tracker = PickupTracker::new();
         tracker.record(PickupEvent::new(PickupKind::Xp, 10), &cfg);
 
-        // At age 0: fully slid out, fading in from 0.
         let e0 = tracker.visible_entries(Anchor::BottomRight)[0];
         assert!((e0.slide_offset_ratio(0.2, true) - 1.0).abs() < 1e-5);
         assert!(e0.alpha(true) < 1e-5);
 
-        // Hold phase: settled at rest, full alpha.
         tracker.advance(1.0);
         let e1 = tracker.visible_entries(Anchor::BottomRight)[0];
         assert!(e1.slide_offset_ratio(0.2, true).abs() < 1e-5);
         assert!((e1.alpha(true) - 1.0).abs() < 1e-5);
 
-        // Mid exit: sliding back out & fading away.
         tracker.advance(1.5);
         let e2 = tracker.visible_entries(Anchor::BottomRight)[0];
         assert!((e2.slide_offset_ratio(0.2, true) - 0.25).abs() < 1e-4);
         assert!((e2.alpha(true) - 0.5).abs() < 1e-4);
         assert!((e2.alpha(false) - 1.0).abs() < 1e-5);
 
-        // Expired after 3.0s.
         tracker.advance(0.6);
         assert!(tracker.is_empty());
     }
 
     #[test]
+    fn non_finite_values_never_panic_or_produce_nan() {
+        assert_eq!(argb(0xFFFFFF, f32::NAN), 0x00FF_FFFF);
+        let entry = NotificationEntry {
+            seq: 0,
+            kind: PickupKind::Xp,
+            count: 5,
+            age_secs: f32::NAN,
+            display_time_secs: f32::INFINITY,
+            fade_duration_secs: f32::NEG_INFINITY,
+        };
+        assert!(entry.is_expired());
+        assert_eq!(entry.alpha(true), 0.0);
+        assert_eq!(entry.slide_offset_ratio(f32::NAN, true), 0.0);
+    }
+
+    #[test]
     fn rarity_lookup_and_ignore_rarity_work() {
         assert_eq!(rarity_for_item_id("golden_apple"), ItemRarity::Rare);
-        assert_eq!(rarity_for_item_id("minecraft:enchanted_book"), ItemRarity::Uncommon);
+        assert_eq!(
+            rarity_for_item_id("minecraft:enchanted_book"),
+            ItemRarity::Uncommon
+        );
         assert_eq!(
             rarity_for_item_id("minecraft:enchanted_golden_apple"),
             ItemRarity::Epic
         );
-        assert_eq!(rarity_for_item_id("minecraft:cobblestone"), ItemRarity::Common);
+        assert_eq!(
+            rarity_for_item_id("minecraft:cobblestone"),
+            ItemRarity::Common
+        );
 
         let mut cfg = Config {
             default_color_rgb: 0xFF5555,

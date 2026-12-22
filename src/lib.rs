@@ -9,15 +9,16 @@ use std::sync::{Mutex, MutexGuard};
 
 use mod_api::{
     self, ClientHost, ClientLevelUnloadEvent, ClientTakeItemEntityEvent, ClientTickPostEvent,
-    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, Corner, DrawContext,
-    HostSide, Hooks, Identifier, ItemKey, ItemRarity as ApiRarity, ItemResource, ItemStack,
+    Command, CommandEvent, ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent,
+    ConfigPath, Corner, DrawContext, Flow, Hand, HostSide, Hooks, Identifier, ItemKey,
+    ItemRarity as ApiRarity, ItemResource, ItemStack, RegisterClientCommandsEvent,
     RegisterConfigsEvent, Registrar, RegistrationContext, RenderGuiPostEvent, SettingChangedEvent,
-    SettingSpec, SettingValue,
+    SettingSpec, SettingValue, Text,
 };
 
 use crate::config::{
     Anchor, CONFIG_FILE_NAME, Config, DisplayAmount, EntryBackground, MAX_ICON_SIZE, MAX_SCALE,
-    MIN_ICON_SIZE, MIN_SCALE,
+    MIN_ICON_SIZE, MIN_SCALE, normalize_item_id,
 };
 use crate::tracker::{
     ItemRarity, NotificationEntry, PickupEvent, PickupKind, PickupTracker, argb,
@@ -26,6 +27,7 @@ use crate::tracker::{
 
 /// Must match `id` in `horizon-mod.toml`.
 const MOD_ID: &str = "pickup_notifier";
+const BLACKLIST_DATA_FILE: &str = "blacklist.txt";
 
 const CAT_BEHAVIOR: &str = "pickup_notifier.category.behavior";
 const CAT_DISPLAY: &str = "pickup_notifier.category.display";
@@ -35,15 +37,34 @@ const CAT_FILTERS: &str = "pickup_notifier.category.filters";
 #[derive(Default)]
 struct ModState {
     config: Config,
+    toml_ignore_items: Vec<String>,
+    command_blacklist: Vec<String>,
     tracker: PickupTracker,
     /// Single-item snapshots keyed by `NotificationEntry::seq` for glint/dye/trim icons.
     icon_stacks: HashMap<u64, ItemStack>,
     synced_host_settings: bool,
+    loaded_command_blacklist: bool,
     logged_first_render: bool,
     logged_first_draw: bool,
 }
 
 impl ModState {
+    fn rebuild_ignore_items(&mut self) {
+        let mut combined =
+            Vec::with_capacity(self.toml_ignore_items.len() + self.command_blacklist.len());
+        for raw in self
+            .toml_ignore_items
+            .iter()
+            .chain(self.command_blacklist.iter())
+        {
+            let norm = normalize_item_id(raw);
+            if !norm.is_empty() && !combined.contains(&norm) {
+                combined.push(norm);
+            }
+        }
+        self.config.ignore_items = combined;
+    }
+
     fn prune_icon_stacks(&mut self) {
         let active: HashSet<u64> = self
             .tracker
@@ -78,13 +99,14 @@ impl PickUpNotifier {
         let cfg = parsed.config.clone();
         {
             let mut state = self.lock_state();
+            state.toml_ignore_items = parsed.config.ignore_items.clone();
             if state.synced_host_settings {
-                state.config.ignore_items = parsed.config.ignore_items;
                 state.config.allow_items = parsed.config.allow_items;
                 state.config.disable_in_creative = parsed.config.disable_in_creative;
             } else {
                 state.config = parsed.config;
             }
+            state.rebuild_ignore_items();
         }
         eprintln!(
             "[{MOD_ID}] config loaded: file={} anchor={} bg={} max={} scale={:.2} icons={}",
@@ -95,6 +117,38 @@ impl PickUpNotifier {
             cfg.scale,
             cfg.draw_icons
         );
+    }
+
+    fn load_command_blacklist(&self, host: &dyn ClientHost) {
+        if host.clock().is_none() {
+            return;
+        }
+        let Ok(path) = ConfigPath::new(BLACKLIST_DATA_FILE) else {
+            return;
+        };
+        let loaded = match host.data_files().read(&path) {
+            Ok(bytes) => parse_blacklist_text(&String::from_utf8_lossy(&bytes)),
+            Err(_) => Vec::new(),
+        };
+        let count = loaded.len();
+        {
+            let mut state = self.lock_state();
+            state.command_blacklist = loaded;
+            state.loaded_command_blacklist = true;
+            state.rebuild_ignore_items();
+        }
+        if count > 0 {
+            eprintln!("[{MOD_ID}] loaded {count} command-blacklisted item(s)");
+        }
+    }
+
+    fn save_command_blacklist(&self, host: &dyn ClientHost, items: &[String]) -> Result<(), String> {
+        let path = ConfigPath::new(BLACKLIST_DATA_FILE)
+            .map_err(|err| format!("invalid blacklist path: {err:?}"))?;
+        let text = format_blacklist_text(items);
+        host.data_files()
+            .write(&path, text.as_bytes())
+            .map_err(|err| format!("failed to save blacklist: {err:?}"))
     }
 
     fn sync_settings_from_host(&self, host: &dyn ClientHost) {
@@ -225,6 +279,7 @@ impl PickUpNotifier {
         }
 
         state.config = state.config.normalized();
+        state.rebuild_ignore_items();
         state.synced_host_settings = true;
     }
 
@@ -256,6 +311,278 @@ impl PickUpNotifier {
             state.tracker.len()
         );
     }
+
+    fn handle_blacklist_command(&self, host: &mut dyn ClientHost, cmd: PunCommand) {
+        if !self.lock_state().loaded_command_blacklist {
+            self.load_command_blacklist(host);
+        }
+
+        match cmd {
+            PunCommand::Help => {
+                send_chat(
+                    host,
+                    "yellow",
+                    "Usage: /pun blacklist <add|remove|list|clear> [item_id|held]",
+                );
+            }
+            PunCommand::BlacklistAdd(target) => {
+                let item_id = match resolve_command_item(host, &target) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        send_chat(host, "red", msg);
+                        return;
+                    }
+                };
+                let (updated_list, already_present) = {
+                    let mut state = self.lock_state();
+                    if state.command_blacklist.contains(&item_id) {
+                        (None, true)
+                    } else {
+                        state.command_blacklist.push(item_id.clone());
+                        state.rebuild_ignore_items();
+                        (Some(state.command_blacklist.clone()), false)
+                    }
+                };
+                if already_present {
+                    send_chat(
+                        host,
+                        "yellow",
+                        &format!("{item_id} is already in your blacklist."),
+                    );
+                    return;
+                }
+                if let Some(list) = updated_list {
+                    if let Err(err) = self.save_command_blacklist(host, &list) {
+                        send_chat(host, "red", &format!("Added {item_id}, but {err}"));
+                    } else {
+                        send_chat(
+                            host,
+                            "green",
+                            &format!("Blacklisted {item_id} ({} total).", list.len()),
+                        );
+                    }
+                }
+            }
+            PunCommand::BlacklistRemove(target) => {
+                let item_id = match resolve_command_item(host, &target) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        send_chat(host, "red", msg);
+                        return;
+                    }
+                };
+                let (updated_list, removed, in_toml) = {
+                    let mut state = self.lock_state();
+                    let before = state.command_blacklist.len();
+                    state.command_blacklist.retain(|entry| entry != &item_id);
+                    let removed = state.command_blacklist.len() < before;
+                    if removed {
+                        state.rebuild_ignore_items();
+                    }
+                    let in_toml = state.toml_ignore_items.contains(&item_id);
+                    (
+                        removed.then(|| state.command_blacklist.clone()),
+                        removed,
+                        in_toml,
+                    )
+                };
+                if !removed {
+                    if in_toml {
+                        send_chat(
+                            host,
+                            "yellow",
+                            &format!(
+                                "{item_id} is ignored by pickup_notifier-client.toml (remove it from ignore_items there)."
+                            ),
+                        );
+                    } else {
+                        send_chat(host, "yellow", &format!("{item_id} is not blacklisted."));
+                    }
+                    return;
+                }
+                if let Some(list) = updated_list {
+                    if let Err(err) = self.save_command_blacklist(host, &list) {
+                        send_chat(host, "red", &format!("Removed {item_id}, but {err}"));
+                    } else if in_toml {
+                        send_chat(
+                            host,
+                            "yellow",
+                            &format!(
+                                "Removed {item_id} from command blacklist, but it is still in pickup_notifier-client.toml."
+                            ),
+                        );
+                    } else {
+                        send_chat(
+                            host,
+                            "green",
+                            &format!("Unblacklisted {item_id} ({} remaining).", list.len()),
+                        );
+                    }
+                }
+            }
+            PunCommand::BlacklistList => {
+                let (cmd_list, toml_list) = {
+                    let state = self.lock_state();
+                    (
+                        state.command_blacklist.clone(),
+                        state.toml_ignore_items.clone(),
+                    )
+                };
+                if cmd_list.is_empty() && toml_list.is_empty() {
+                    send_chat(host, "gray", "Blacklist is empty.");
+                    return;
+                }
+                if !cmd_list.is_empty() {
+                    send_chat(
+                        host,
+                        "aqua",
+                        &format!("Blacklisted ({}): {}", cmd_list.len(), cmd_list.join(", ")),
+                    );
+                }
+                if !toml_list.is_empty() {
+                    send_chat(
+                        host,
+                        "gray",
+                        &format!(
+                            "Config ignore_items ({}): {}",
+                            toml_list.len(),
+                            toml_list.join(", ")
+                        ),
+                    );
+                }
+            }
+            PunCommand::BlacklistClear => {
+                let (cleared, toml_count) = {
+                    let mut state = self.lock_state();
+                    let count = state.command_blacklist.len();
+                    state.command_blacklist.clear();
+                    state.rebuild_ignore_items();
+                    (count, state.toml_ignore_items.len())
+                };
+                if let Err(err) = self.save_command_blacklist(host, &[]) {
+                    send_chat(host, "red", &format!("Cleared in memory, but {err}"));
+                    return;
+                }
+                if cleared == 0 {
+                    send_chat(host, "yellow", "Command blacklist is already empty.");
+                } else if toml_count > 0 {
+                    send_chat(
+                        host,
+                        "green",
+                        &format!(
+                            "Cleared {cleared} command-blacklisted item(s) ({toml_count} from config still active)."
+                        ),
+                    );
+                } else {
+                    send_chat(
+                        host,
+                        "green",
+                        &format!("Cleared {cleared} blacklisted item(s)."),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PunCommand {
+    Help,
+    BlacklistAdd(String),
+    BlacklistRemove(String),
+    BlacklistList,
+    BlacklistClear,
+}
+
+fn parse_pun_command(raw_command: &str) -> Option<PunCommand> {
+    let trimmed = raw_command.trim().trim_start_matches('/');
+    let mut parts = trimmed.split_whitespace();
+    let root = parts.next()?.to_ascii_lowercase();
+    if root != "pun" && root != "pickupnotifier" {
+        return None;
+    }
+
+    let Some(group) = parts.next() else {
+        return Some(PunCommand::Help);
+    };
+    if !group.eq_ignore_ascii_case("blacklist") && !group.eq_ignore_ascii_case("bl") {
+        return Some(PunCommand::Help);
+    }
+
+    let Some(action) = parts.next() else {
+        return Some(PunCommand::BlacklistList);
+    };
+    match action.to_ascii_lowercase().as_str() {
+        "add" => match parts.next() {
+            Some(arg) if parts.next().is_none() => Some(PunCommand::BlacklistAdd(arg.to_string())),
+            _ => Some(PunCommand::Help),
+        },
+        "remove" | "del" | "rm" => match parts.next() {
+            Some(arg) if parts.next().is_none() => {
+                Some(PunCommand::BlacklistRemove(arg.to_string()))
+            }
+            _ => Some(PunCommand::Help),
+        },
+        "list" | "ls" if parts.next().is_none() => Some(PunCommand::BlacklistList),
+        "clear" if parts.next().is_none() => Some(PunCommand::BlacklistClear),
+        _ => Some(PunCommand::Help),
+    }
+}
+
+fn resolve_command_item(host: &dyn ClientHost, raw_arg: &str) -> Result<String, &'static str> {
+    if raw_arg.eq_ignore_ascii_case("held") || raw_arg.eq_ignore_ascii_case("hand") {
+        let stack = host
+            .local_held_stack(Hand::Main)
+            .or_else(|| host.local_held_stack(Hand::Off))
+            .ok_or("Hold an item in your hand, or pass an item id.")?;
+        let id = normalize_item_id(&stack.item().id(host));
+        if id.is_empty() {
+            return Err("Could not read the held item's ID.");
+        }
+        return Ok(id);
+    }
+    let norm = normalize_item_id(raw_arg);
+    if norm.is_empty() || Identifier::parse(&norm).is_err() {
+        return Err("Invalid item ID (expected e.g. `cobblestone`, `minecraft:dirt`, or `held`).");
+    }
+    Ok(norm)
+}
+
+fn send_chat(host: &mut dyn ClientHost, body_color: &str, message: &str) {
+    let mut prefix = Text::literal("[Pick Up Notifier] ");
+    prefix.style.color = Some("gold".to_string());
+    let mut body = Text::literal(message);
+    body.style.color = Some(body_color.to_string());
+    let _ = host.chat_line(prefix.append(body));
+}
+
+fn parse_blacklist_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let norm = normalize_item_id(line);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn format_blacklist_text(items: &[String]) -> String {
+    let mut out = String::new();
+    for item in items {
+        let norm = normalize_item_id(item);
+        if !norm.is_empty() {
+            out.push_str(&norm);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn client_command(usage: &str) -> Command {
+    let mut cmd = Command::new(usage);
+    cmd.aliases = vec!["pickupnotifier".to_string()];
+    cmd
 }
 
 fn positive_amount(amount: i32, fallback: u32) -> u32 {
@@ -780,6 +1107,37 @@ impl Hooks for PickUpNotifier {
         );
     }
 
+    fn register_client_commands(
+        &self,
+        _host: &mut dyn ClientHost,
+        event: &mut RegisterClientCommandsEvent<'_>,
+    ) {
+        event.commands.push(client_command("pun blacklist list"));
+        event.commands.push(client_command("pun blacklist clear"));
+        event.commands.push(client_command("pun blacklist add held"));
+        event
+            .commands
+            .push(client_command("pun blacklist add <item:word>"));
+        event
+            .commands
+            .push(client_command("pun blacklist remove held"));
+        event
+            .commands
+            .push(client_command("pun blacklist remove <item:word>"));
+    }
+
+    fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+        let Some(cmd) = parse_pun_command(event.command) else {
+            return Flow::Continue;
+        };
+        if host.clock().is_none() {
+            return Flow::Continue;
+        }
+        self.handle_blacklist_command(host, cmd);
+        event.cancelled = true;
+        Flow::Cancel
+    }
+
     fn setting_changed(&self, host: &mut dyn ClientHost, event: &mut SettingChangedEvent<'_>) {
         if event.mod_id != MOD_ID {
             return;
@@ -801,7 +1159,7 @@ impl Hooks for PickUpNotifier {
             &Config::default_toml(),
         ));
         eprintln!(
-            "[{MOD_ID}] init: registered client config `{CONFIG_FILE_NAME}` (hooks: register, setting_changed, client_take_item_entity, client_tick_post, render_gui_post)"
+            "[{MOD_ID}] init: registered client config `{CONFIG_FILE_NAME}` (hooks: register, register_client_commands, command, setting_changed, client_take_item_entity, client_tick_post, render_gui_post)"
         );
     }
 
@@ -820,6 +1178,9 @@ impl Hooks for PickUpNotifier {
     ) {
         if host.clock().is_none() {
             return;
+        }
+        if !self.lock_state().loaded_command_blacklist {
+            self.load_command_blacklist(host);
         }
 
         let Some(entity_type) = event.collected.kind(host) else {
@@ -863,14 +1224,20 @@ impl Hooks for PickUpNotifier {
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         // `client_tick_post` also fires on the title screen; never call `#[access(WorldOnly)]`
-        // setting readers until `host.clock().is_some()` confirms a client world is loaded.
+        // setting/data readers until `host.clock().is_some()` confirms a client world is loaded.
         if host.clock().is_none() {
             return;
         }
 
-        let needs_sync = !self.lock_state().synced_host_settings;
-        if needs_sync {
+        let (needs_settings, needs_blacklist) = {
+            let state = self.lock_state();
+            (!state.synced_host_settings, !state.loaded_command_blacklist)
+        };
+        if needs_settings {
             self.sync_settings_from_host(host);
+        }
+        if needs_blacklist {
+            self.load_command_blacklist(host);
         }
 
         let mut state = self.lock_state();
@@ -1220,5 +1587,42 @@ mod tests {
         assert_eq!(positive_amount(0, 7), 7);
         assert_eq!(positive_amount(-3, 4), 4);
         assert_eq!(positive_amount(i32::MIN, 0), 1);
+    }
+
+    #[test]
+    fn parses_pun_and_pickupnotifier_commands() {
+        assert_eq!(parse_pun_command("punch someone"), None);
+        assert_eq!(parse_pun_command("pun"), Some(PunCommand::Help));
+        assert_eq!(
+            parse_pun_command("/pun blacklist add cobblestone"),
+            Some(PunCommand::BlacklistAdd("cobblestone".to_string()))
+        );
+        assert_eq!(
+            parse_pun_command("pickupnotifier bl add held"),
+            Some(PunCommand::BlacklistAdd("held".to_string()))
+        );
+        assert_eq!(
+            parse_pun_command("pun blacklist remove minecraft:dirt"),
+            Some(PunCommand::BlacklistRemove("minecraft:dirt".to_string()))
+        );
+        assert_eq!(
+            parse_pun_command("pun blacklist list"),
+            Some(PunCommand::BlacklistList)
+        );
+        assert_eq!(
+            parse_pun_command("pun blacklist clear"),
+            Some(PunCommand::BlacklistClear)
+        );
+    }
+
+    #[test]
+    fn blacklist_text_round_trips_and_deduplicates() {
+        let raw = "cobblestone\n\nminecraft:dirt\nDIRT\n";
+        let parsed = parse_blacklist_text(raw);
+        assert_eq!(parsed, vec!["minecraft:cobblestone", "minecraft:dirt"]);
+        assert_eq!(
+            format_blacklist_text(&parsed),
+            "minecraft:cobblestone\nminecraft:dirt\n"
+        );
     }
 }

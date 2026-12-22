@@ -1,6 +1,6 @@
 id = "pickup_notifier"
 name = "Pick Up Notifier"
-version = "2.1.1"
+version = "3.0.0"
 description = "Clean, customizable pickup notifications for Horizon MC"
 authors = ["ExwrLOL"]
 license = "MIT"
@@ -9,5 +9,5 @@ side = "client"
 capabilities = ["registries"]
 
 [wasm]
-sha512 = "581cd977987cac34b7e00dcd1fc9f67cb6d17b9d5d9acd4549edff2babb57c78efdb8d4c48029929fe56cea25f7331da47584b079a2decc040532358e3e47088"
+sha512 = "98ac789cfefc5fe2443488d0137b92146a2a994761eafe5f7756a1ed95290d4c7005aed50466924d4846a95dd4a6df9df9287afbb184f58fea321642992a1076"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
