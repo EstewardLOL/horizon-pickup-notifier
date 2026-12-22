@@ -138,9 +138,14 @@ impl PickupKind {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| prettify_item_id(&norm_id));
+        let final_name = if name.is_empty() {
+            "Item".to_string()
+        } else {
+            name
+        };
         Self::Item {
             id: norm_id,
-            display_name: name,
+            display_name: final_name,
             rarity,
         }
     }
@@ -153,18 +158,29 @@ impl PickupKind {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| prettify_item_id(&norm_id));
+        let final_name = if name.is_empty() {
+            "Arrow".to_string()
+        } else {
+            name
+        };
         Self::Arrow {
             id: norm_id,
-            display_name: name,
+            display_name: final_name,
         }
     }
 
     /// Stable key used when merging repeated pickups.
+    /// Includes both normalized ID and lowercase display name so distinct fallback
+    /// or custom-named items can never collide and merge together.
     pub fn merge_key(&self) -> String {
         match self {
-            Self::Item { id, .. } => format!("item:{id}"),
+            Self::Item {
+                id, display_name, ..
+            } => format!("item:{id}:{}", display_name.trim().to_ascii_lowercase()),
             Self::Xp => "xp".to_string(),
-            Self::Arrow { id, .. } => format!("arrow:{id}"),
+            Self::Arrow { id, display_name } => {
+                format!("arrow:{id}:{}", display_name.trim().to_ascii_lowercase())
+            }
         }
     }
 
@@ -228,25 +244,29 @@ pub struct NotificationEntry {
     pub fade_duration_secs: f32,
 }
 
+fn safe_non_neg(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
 impl NotificationEntry {
     /// Total lifetime in seconds (hold + exit duration).
     pub fn total_lifetime_secs(&self) -> f32 {
-        self.display_time_secs.max(0.0) + self.fade_duration_secs.max(0.0)
+        safe_non_neg(self.display_time_secs) + safe_non_neg(self.fade_duration_secs)
     }
 
     /// Whether this entry has finished exiting.
     pub fn is_expired(&self) -> bool {
-        self.age_secs >= self.total_lifetime_secs()
+        !self.age_secs.is_finite() || self.age_secs >= self.total_lifetime_secs()
     }
 
     /// Opacity multiplier in `0.0..=1.0` covering fade-in, hold, and fade-out.
     pub fn alpha(&self, fade_away: bool) -> f32 {
         let total = self.total_lifetime_secs();
-        if total <= 0.0 || self.age_secs >= total {
+        if total <= 0.0 || !self.age_secs.is_finite() || self.age_secs >= total {
             return 0.0;
         }
-        let age = self.age_secs.max(0.0);
-        let hold = self.display_time_secs.max(0.0);
+        let age = safe_non_neg(self.age_secs);
+        let hold = safe_non_neg(self.display_time_secs);
         let fade_in = FADE_IN_SECS.min(hold * 0.5);
         if fade_in > 0.0 && age < fade_in {
             return (age / fade_in).clamp(0.0, 1.0);
@@ -254,7 +274,7 @@ impl NotificationEntry {
         if age <= hold || !fade_away {
             return 1.0;
         }
-        let fade_out = self.fade_duration_secs.max(0.0);
+        let fade_out = safe_non_neg(self.fade_duration_secs);
         if fade_out <= 0.0 {
             return 0.0;
         }
@@ -263,19 +283,20 @@ impl NotificationEntry {
 
     /// Horizontal off-screen slide factor: `0.0` at rest, `1.0` fully off the anchored edge.
     pub fn slide_offset_ratio(&self, move_duration_secs: f32, move_out_of_screen: bool) -> f32 {
-        let age = self.age_secs.max(0.0);
-        let hold = self.display_time_secs.max(0.0);
-        let move_in = move_duration_secs.max(0.0).min(hold * 0.5);
+        if !self.age_secs.is_finite() {
+            return 0.0;
+        }
+        let age = safe_non_neg(self.age_secs);
+        let hold = safe_non_neg(self.display_time_secs);
+        let move_in = safe_non_neg(move_duration_secs).min(hold * 0.5);
         if move_in > 0.0 && age < move_in {
             let t = (age / move_in).clamp(0.0, 1.0);
-            // Smooth ease-out cubic: slides in quickly and settles gently.
             return (1.0 - t).powi(3);
         }
         if move_out_of_screen && age > hold {
-            let exit_dur = self.fade_duration_secs.max(0.0);
+            let exit_dur = safe_non_neg(self.fade_duration_secs);
             if exit_dur > 0.0 {
                 let t = ((age - hold) / exit_dur).clamp(0.0, 1.0);
-                // Smooth ease-in quadratic: accelerates off the edge.
                 return t * t;
             }
         }
@@ -347,6 +368,7 @@ impl PickupTracker {
 
     /// Record a pickup event according to `config`. Returns `true` if displayed/merged.
     pub fn record(&mut self, event: PickupEvent, config: &Config) -> bool {
+        self.entries.retain(|entry| !entry.is_expired());
         if event.count == 0 {
             return false;
         }
@@ -383,7 +405,6 @@ impl PickupTracker {
                 existing.seq = seq;
                 existing.display_time_secs = cfg.display_time_secs;
                 existing.fade_duration_secs = cfg.fade_duration_secs;
-                // Keep already-visible entries settled instead of re-sliding from off-screen.
                 let settled_age = FADE_IN_SECS
                     .max(cfg.move_duration_secs)
                     .min(cfg.display_time_secs * 0.5);
@@ -479,13 +500,52 @@ pub fn prettify_item_id(id: &str) -> String {
 
 /// Pack an RGB hex color and `0.0..=1.0` alpha multiplier into `0xAARRGGBB`.
 pub fn argb(rgb: u32, alpha: f32) -> u32 {
-    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let safe = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let a = (safe * 255.0).round() as u32;
     (a << 24) | (rgb & 0x00FF_FFFF)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_merges_distinct_items_even_with_fallback_ids() {
+        let cfg = Config::default();
+        let mut tracker = PickupTracker::new();
+
+        tracker.record(
+            PickupEvent::new(
+                PickupKind::item("minecraft:item", Some("Ender Pearl"), ItemRarity::Common),
+                1,
+            ),
+            &cfg,
+        );
+        tracker.record(
+            PickupEvent::new(
+                PickupKind::item("minecraft:item", Some("Dirt"), ItemRarity::Common),
+                3,
+            ),
+            &cfg,
+        );
+        tracker.record(
+            PickupEvent::new(
+                PickupKind::item(
+                    "pickup_unknown:ender_pearl",
+                    Some("Ender Pearl"),
+                    ItemRarity::Common,
+                ),
+                1,
+            ),
+            &cfg,
+        );
+
+        assert_eq!(tracker.len(), 3);
+    }
 
     #[test]
     fn merges_repeated_items_and_keeps_settled() {
@@ -568,38 +628,56 @@ mod tests {
         let mut tracker = PickupTracker::new();
         tracker.record(PickupEvent::new(PickupKind::Xp, 10), &cfg);
 
-        // At age 0: fully slid out, fading in from 0.
         let e0 = tracker.visible_entries(Anchor::BottomRight)[0];
         assert!((e0.slide_offset_ratio(0.2, true) - 1.0).abs() < 1e-5);
         assert!(e0.alpha(true) < 1e-5);
 
-        // Hold phase: settled at rest, full alpha.
         tracker.advance(1.0);
         let e1 = tracker.visible_entries(Anchor::BottomRight)[0];
         assert!(e1.slide_offset_ratio(0.2, true).abs() < 1e-5);
         assert!((e1.alpha(true) - 1.0).abs() < 1e-5);
 
-        // Mid exit: sliding back out & fading away.
         tracker.advance(1.5);
         let e2 = tracker.visible_entries(Anchor::BottomRight)[0];
         assert!((e2.slide_offset_ratio(0.2, true) - 0.25).abs() < 1e-4);
         assert!((e2.alpha(true) - 0.5).abs() < 1e-4);
         assert!((e2.alpha(false) - 1.0).abs() < 1e-5);
 
-        // Expired after 3.0s.
         tracker.advance(0.6);
         assert!(tracker.is_empty());
     }
 
     #[test]
+    fn non_finite_values_never_panic_or_produce_nan() {
+        assert_eq!(argb(0xFFFFFF, f32::NAN), 0x00FF_FFFF);
+        let entry = NotificationEntry {
+            seq: 0,
+            kind: PickupKind::Xp,
+            count: 5,
+            age_secs: f32::NAN,
+            display_time_secs: f32::INFINITY,
+            fade_duration_secs: f32::NEG_INFINITY,
+        };
+        assert!(entry.is_expired());
+        assert_eq!(entry.alpha(true), 0.0);
+        assert_eq!(entry.slide_offset_ratio(f32::NAN, true), 0.0);
+    }
+
+    #[test]
     fn rarity_lookup_and_ignore_rarity_work() {
         assert_eq!(rarity_for_item_id("golden_apple"), ItemRarity::Rare);
-        assert_eq!(rarity_for_item_id("minecraft:enchanted_book"), ItemRarity::Uncommon);
+        assert_eq!(
+            rarity_for_item_id("minecraft:enchanted_book"),
+            ItemRarity::Uncommon
+        );
         assert_eq!(
             rarity_for_item_id("minecraft:enchanted_golden_apple"),
             ItemRarity::Epic
         );
-        assert_eq!(rarity_for_item_id("minecraft:cobblestone"), ItemRarity::Common);
+        assert_eq!(
+            rarity_for_item_id("minecraft:cobblestone"),
+            ItemRarity::Common
+        );
 
         let mut cfg = Config {
             default_color_rgb: 0xFF5555,

@@ -25,7 +25,7 @@ env:
 
 jobs:
   build:
-    name: Check, Test, Lint & Build WASM
+    name: Test, Lint, Build WASM & Verify
     runs-on: ubuntu-latest
 
     steps:
@@ -92,21 +92,26 @@ jobs:
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "SDK not cached yet; fast checks will run right after build --wasm fetches .horizon/sdk/."
+            echo "SDK not cached yet; tests and clippy will run right after build --wasm fetches .horizon/sdk/."
           fi
 
-      - name: Fast pre-build checks (manifest, tests, clippy)
+      - name: Fast pre-build checks (tests & clippy)
         if: steps.sdk.outputs.ready == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          if grep -qE '^\s*\[wasm\]' horizon-mod.toml; then
-            cargo horizon-mod check
-          else
-            echo "Skipping pre-build 'cargo horizon-mod check' (source repo has no [wasm] table yet; packaged .hmod is checked after build --wasm)."
-          fi
           cargo test
           cargo clippy --all-targets -- -D warnings
+
+      - name: Strip leftover [wasm] table if mod.wasm is absent
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f mod.wasm ]] && grep -qE '^\s*\[wasm\]' horizon-mod.toml; then
+            echo "Removing stale [wasm] section from horizon-mod.toml before build --wasm..."
+            awk '/^[[:space:]]*\[wasm\]/{skip=1; next} /^[[:space:]]*\[/{skip=0} !skip' horizon-mod.toml > horizon-mod.toml.tmp
+            mv horizon-mod.toml.tmp horizon-mod.toml
+          fi
 
       - name: Build sandboxed WebAssembly .hmod
         run: cargo horizon-mod build --wasm

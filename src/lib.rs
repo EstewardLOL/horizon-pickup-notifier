@@ -5,7 +5,7 @@ pub mod config;
 pub mod tracker;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use mod_api::{
     self, ClientHost, ClientLevelUnloadEvent, ClientTakeItemEntityEvent, ClientTickPostEvent,
@@ -15,7 +15,10 @@ use mod_api::{
     SettingSpec, SettingValue,
 };
 
-use crate::config::{Anchor, CONFIG_FILE_NAME, Config, DisplayAmount, EntryBackground};
+use crate::config::{
+    Anchor, CONFIG_FILE_NAME, Config, DisplayAmount, EntryBackground, MAX_ICON_SIZE, MAX_SCALE,
+    MIN_ICON_SIZE, MIN_SCALE,
+};
 use crate::tracker::{
     ItemRarity, NotificationEntry, PickupEvent, PickupKind, PickupTracker, argb,
     rarity_for_item_id,
@@ -58,6 +61,12 @@ pub struct PickUpNotifier {
 }
 
 impl PickUpNotifier {
+    fn lock_state(&self) -> MutexGuard<'_, ModState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn apply_config(&self, file: &ConfigFile) {
         if file.mod_id != MOD_ID || file.kind != ConfigKind::Client {
             return;
@@ -67,7 +76,8 @@ impl PickUpNotifier {
             eprintln!("[{MOD_ID}] config warning: {warning}");
         }
         let cfg = parsed.config.clone();
-        if let Ok(mut state) = self.state.lock() {
+        {
+            let mut state = self.lock_state();
             if state.synced_host_settings {
                 state.config.ignore_items = parsed.config.ignore_items;
                 state.config.allow_items = parsed.config.allow_items;
@@ -88,9 +98,14 @@ impl PickUpNotifier {
     }
 
     fn sync_settings_from_host(&self, host: &dyn ClientHost) {
-        let Ok(mut state) = self.state.lock() else {
+        // `setting_*` readers carry `#[access(WorldOnly)]` in the Dec 20 SDK and trap if called
+        // on the title screen or outside a loaded world. `host.clock()` is `#[access(ClientSetup)]`
+        // and returns `Some(...)` only while a client world is active.
+        if host.clock().is_none() {
             return;
-        };
+        }
+
+        let mut state = self.lock_state();
         let cfg = &mut state.config;
 
         if let Some(v) = host.setting_bool("combine_entries") {
@@ -99,13 +114,19 @@ impl PickUpNotifier {
         if let Some(v) = host.setting_bool("add_experience_values") {
             cfg.add_experience_values = v;
         }
-        if let Some(v) = host.setting_f64("display_time_secs") {
+        if let Some(v) = host.setting_f64("display_time_secs")
+            && v.is_finite()
+        {
             cfg.display_time_secs = v as f32;
         }
-        if let Some(v) = host.setting_f64("fade_duration_secs") {
+        if let Some(v) = host.setting_f64("fade_duration_secs")
+            && v.is_finite()
+        {
             cfg.fade_duration_secs = v as f32;
         }
-        if let Some(v) = host.setting_f64("move_duration_secs") {
+        if let Some(v) = host.setting_f64("move_duration_secs")
+            && v.is_finite()
+        {
             cfg.move_duration_secs = v as f32;
         }
         if let Some(v) = host.setting_bool("move_out_of_screen") {
@@ -114,10 +135,14 @@ impl PickUpNotifier {
         if let Some(v) = host.setting_bool("fade_away") {
             cfg.fade_away = v;
         }
-        if let Some(v) = host.setting_f64("max_entries") {
-            cfg.max_entries = v.round().max(1.0) as usize;
+        if let Some(v) = host.setting_f64("max_entries")
+            && v.is_finite()
+        {
+            cfg.max_entries = v.round().clamp(1.0, 30.0) as usize;
         }
-        if let Some(v) = host.setting_f64("max_height_ratio") {
+        if let Some(v) = host.setting_f64("max_height_ratio")
+            && v.is_finite()
+        {
             cfg.max_height_ratio = v as f32;
         }
         if let Some(v) = host.setting_bool("hide_under_debug") {
@@ -127,22 +152,32 @@ impl PickUpNotifier {
         if let Some(idx) = host.setting_choice("anchor") {
             cfg.anchor = anchor_from_index(idx);
         }
-        if let Some(v) = host.setting_f64("offset_x") {
-            cfg.offset_x = v.round() as i32;
+        if let Some(v) = host.setting_f64("offset_x")
+            && v.is_finite()
+        {
+            cfg.offset_x = v.round().clamp(-1000.0, 1000.0) as i32;
         }
-        if let Some(v) = host.setting_f64("offset_y") {
-            cfg.offset_y = v.round() as i32;
+        if let Some(v) = host.setting_f64("offset_y")
+            && v.is_finite()
+        {
+            cfg.offset_y = v.round().clamp(-1000.0, 1000.0) as i32;
         }
-        if let Some(v) = host.setting_f64("scale") {
+        if let Some(v) = host.setting_f64("scale")
+            && v.is_finite()
+        {
             cfg.scale = v as f32;
         }
-        if let Some(v) = host.setting_f64("row_spacing") {
-            cfg.row_spacing = v.round() as i32;
+        if let Some(v) = host.setting_f64("row_spacing")
+            && v.is_finite()
+        {
+            cfg.row_spacing = v.round().clamp(0.0, 24.0) as i32;
         }
         if let Some(v) = host.setting_bool("draw_icons") {
             cfg.draw_icons = v;
         }
-        if let Some(v) = host.setting_f64("icon_size") {
+        if let Some(v) = host.setting_f64("icon_size")
+            && v.is_finite()
+        {
             cfg.icon_size = v as f32;
         }
         if let Some(v) = host.setting_bool("display_item_name") {
@@ -161,7 +196,9 @@ impl PickUpNotifier {
         if let Some(idx) = host.setting_choice("entry_background") {
             cfg.entry_background = background_from_index(idx);
         }
-        if let Some(v) = host.setting_f64("background_opacity") {
+        if let Some(v) = host.setting_f64("background_opacity")
+            && v.is_finite()
+        {
             cfg.background_opacity = v as f32;
         }
         if let Some(v) = host.setting_bool("text_shadow") {
@@ -192,34 +229,40 @@ impl PickUpNotifier {
     }
 
     fn record_pickup(&self, pickup: PickupEvent, icon_stack: Option<ItemStack>, source: &str) {
-        if let Ok(mut state) = self.state.lock() {
-            let config = state.config.clone();
-            let has_stack = icon_stack.is_some();
-            let recorded = state.tracker.record(pickup.clone(), &config);
-            if recorded
-                && let Some(stack) = icon_stack
-                && let Some(latest_seq) = state
-                    .tracker
-                    .visible_entries(config.anchor)
-                    .into_iter()
-                    .map(|entry| entry.seq)
-                    .max()
-            {
-                state.icon_stacks.insert(latest_seq, stack);
-            }
-            if recorded {
-                state.prune_icon_stacks();
-            }
-            eprintln!(
-                "[{MOD_ID}] pickup ({source}): id={:?} name={} x{} stack={} -> recorded={recorded} active={}",
-                pickup.kind.item_id(),
-                pickup.kind.display_name(),
-                pickup.count,
-                has_stack,
-                state.tracker.len()
-            );
+        let mut state = self.lock_state();
+        let config = state.config.clone();
+        let has_stack = icon_stack.is_some();
+        let recorded = state.tracker.record(pickup.clone(), &config);
+        if recorded
+            && let Some(stack) = icon_stack
+            && let Some(latest_seq) = state
+                .tracker
+                .visible_entries(config.anchor)
+                .into_iter()
+                .map(|entry| entry.seq)
+                .max()
+        {
+            state.icon_stacks.insert(latest_seq, stack);
         }
+        if recorded {
+            state.prune_icon_stacks();
+        }
+        eprintln!(
+            "[{MOD_ID}] pickup ({source}): id={:?} name={} x{} stack={} -> recorded={recorded} active={}",
+            pickup.kind.item_id(),
+            pickup.kind.display_name(),
+            pickup.count,
+            has_stack,
+            state.tracker.len()
+        );
     }
+}
+
+fn positive_amount(amount: i32, fallback: u32) -> u32 {
+    u32::try_from(amount)
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or(fallback.max(1))
 }
 
 fn anchor_from_index(idx: u32) -> Anchor {
@@ -347,28 +390,23 @@ fn item_pickup_from_entity(
         && let Some(stack) = item_entity.stack(host)
     {
         let item_id = stack.item().id(host);
-        let count = if event.amount > 0 {
-            event.amount.unsigned_abs()
-        } else {
-            stack.count().max(1)
-        };
-        let resource = ItemResource::of(&stack);
-        let rarity = map_api_rarity(resource.rarity(host), &item_id);
-        let custom_name = stack.display_name_plain(host);
-        let icon_stack = resource.to_stack(1);
-        return (
-            Some(PickupEvent::new(
-                PickupKind::item(&item_id, custom_name.as_deref(), rarity),
-                count,
-            )),
-            icon_stack,
-            "item_stack",
-        );
+        if !item_id.trim().is_empty() {
+            let count = positive_amount(event.amount, stack.count());
+            let resource = ItemResource::of(&stack);
+            let rarity = map_api_rarity(resource.rarity(host), &item_id);
+            let custom_name = stack.display_name_plain(host);
+            let icon_stack = resource.to_stack(1);
+            return (
+                Some(PickupEvent::new(
+                    PickupKind::item(&item_id, custom_name.as_deref(), rarity),
+                    count,
+                )),
+                icon_stack,
+                "item_stack",
+            );
+        }
     }
 
-    // Fallback when Horizon's client does not expose `ItemEntityRef::stack` directly:
-    // resolve the real registry ID from the entity's display name so icons, rarity colors,
-    // filters, and per-item merging all stay accurate.
     let raw_name = event
         .collected
         .name(host)
@@ -378,7 +416,7 @@ fn item_pickup_from_entity(
     let resolved_id = resolve_item_id_from_name(host, trimmed_name);
     let rarity = rarity_for_item_id(&resolved_id);
     let display_name = (!trimmed_name.is_empty()).then_some(trimmed_name);
-    let count = event.amount.max(1).unsigned_abs();
+    let count = positive_amount(event.amount, 1);
     let source = if resolved_id.starts_with("pickup_unknown:") {
         "name_unknown"
     } else {
@@ -746,7 +784,13 @@ impl Hooks for PickUpNotifier {
         if event.mod_id != MOD_ID {
             return;
         }
-        self.sync_settings_from_host(host);
+        if host.clock().is_some() {
+            self.sync_settings_from_host(host);
+        } else {
+            // Outside a world (e.g. Title Screen Options), defer `WorldOnly` setting reads
+            // until the first in-world tick so Horizon never traps on `WorldOnly` access.
+            self.lock_state().synced_host_settings = false;
+        }
         eprintln!("[{MOD_ID}] setting updated: `{}`", event.key);
     }
 
@@ -774,6 +818,10 @@ impl Hooks for PickUpNotifier {
         host: &mut dyn ClientHost,
         event: &mut ClientTakeItemEntityEvent,
     ) {
+        if host.clock().is_none() {
+            return;
+        }
+
         let Some(entity_type) = event.collected.kind(host) else {
             let (maybe_pickup, icon_stack, source) = item_pickup_from_entity(host, event);
             if let Some(pickup) = maybe_pickup {
@@ -790,7 +838,7 @@ impl Hooks for PickUpNotifier {
         let (maybe_pickup, icon_stack, source) = match type_path {
             "item" => item_pickup_from_entity(host, event),
             "experience_orb" => {
-                let amount = event.amount.max(1).unsigned_abs();
+                let amount = positive_amount(event.amount, 1);
                 (
                     Some(PickupEvent::new(PickupKind::Xp, amount)),
                     None,
@@ -798,7 +846,7 @@ impl Hooks for PickUpNotifier {
                 )
             }
             "arrow" | "spectral_arrow" | "trident" => {
-                let count = event.amount.max(1).unsigned_abs();
+                let count = positive_amount(event.amount, 1);
                 (
                     Some(PickupEvent::new(PickupKind::arrow(&type_id, None), count)),
                     None,
@@ -814,17 +862,20 @@ impl Hooks for PickUpNotifier {
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
-        let needs_sync = self
-            .state
-            .lock()
-            .is_ok_and(|state| !state.synced_host_settings);
+        // `client_tick_post` also fires on the title screen; never call `#[access(WorldOnly)]`
+        // setting readers until `host.clock().is_some()` confirms a client world is loaded.
+        if host.clock().is_none() {
+            return;
+        }
+
+        let needs_sync = !self.lock_state().synced_host_settings;
         if needs_sync {
             self.sync_settings_from_host(host);
         }
-        if let Ok(mut state) = self.state.lock() {
-            state.tracker.tick();
-            state.prune_icon_stacks();
-        }
+
+        let mut state = self.lock_state();
+        state.tracker.tick();
+        state.prune_icon_stacks();
     }
 
     fn client_level_unload(
@@ -832,13 +883,16 @@ impl Hooks for PickUpNotifier {
         _host: &mut dyn ClientHost,
         _event: &mut ClientLevelUnloadEvent<'_>,
     ) {
-        if let Ok(mut state) = self.state.lock() {
-            state.tracker.clear();
-            state.icon_stacks.clear();
-        }
+        let mut state = self.lock_state();
+        state.tracker.clear();
+        state.icon_stacks.clear();
     }
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        if host.clock().is_none() {
+            return;
+        }
+
         let (config, entries, icon_stacks, should_log_render, should_log_draw): (
             Config,
             Vec<NotificationEntry>,
@@ -846,9 +900,7 @@ impl Hooks for PickUpNotifier {
             bool,
             bool,
         ) = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
+            let mut state = self.lock_state();
             let log_render = !state.logged_first_render;
             if log_render {
                 state.logged_first_render = true;
@@ -883,8 +935,6 @@ impl Hooks for PickUpNotifier {
             return;
         }
 
-        // `native_corner_shown(corner)` returns `true` when F3 leaves that corner FREE,
-        // and `false` when F3 is actively occupying it.
         if config.hide_under_debug && !host.native_corner_shown(to_api_corner(config.anchor)) {
             return;
         }
@@ -946,7 +996,11 @@ fn draw_notifications(
         return;
     }
 
-    let scale = config.scale;
+    let scale = if config.scale.is_finite() {
+        config.scale.clamp(MIN_SCALE, MAX_SCALE)
+    } else {
+        1.0
+    };
     let has_bg = config.entry_background != EntryBackground::None;
     let pad_x = if has_bg { 4.0 * scale } else { 1.0 * scale };
     let pad_y = if has_bg { 2.0 * scale } else { 1.0 * scale };
@@ -956,19 +1010,25 @@ fn draw_notifications(
         0.0
     };
     let icon_size = if config.draw_icons {
-        config.icon_size * scale
+        let base_icon = if config.icon_size.is_finite() {
+            config.icon_size.clamp(MIN_ICON_SIZE, MAX_ICON_SIZE)
+        } else {
+            12.0
+        };
+        base_icon * scale
     } else {
         0.0
     };
     let icon_gap = 4.0 * scale;
     let text_h = 8.0 * scale;
     let row_h = icon_size.max(text_h) + pad_y * 2.0;
-    let row_gap = config.row_spacing as f32 * scale;
+    let row_gap = (config.row_spacing.clamp(0, 24) as f32) * scale;
+    let step_y = (row_h + row_gap).max(1.0);
 
-    let max_h = (gui_h * config.max_height_ratio).max(row_h);
-    let max_rows = (((max_h + row_gap) / (row_h + row_gap)).floor() as usize)
+    let max_h = (gui_h * config.max_height_ratio.clamp(0.1, 1.0)).max(row_h);
+    let max_rows = (((max_h + row_gap) / step_y).floor() as usize)
         .max(1)
-        .min(config.max_entries);
+        .min(config.max_entries.max(1));
     let visible: &[NotificationEntry] = if entries.len() > max_rows {
         if config.anchor.is_bottom() {
             &entries[entries.len() - max_rows..]
@@ -990,18 +1050,23 @@ fn draw_notifications(
 
     for entry in visible {
         let alpha = entry.alpha(config.fade_away);
-        if alpha <= 0.01 {
-            y += (row_h + row_gap).round();
+        if !alpha.is_finite() || alpha <= 0.01 {
+            y += step_y.round();
             continue;
         }
 
         let icon = resolve_icon(host, config, entry, icon_stacks);
         let has_icon = !matches!(icon, ResolvedIcon::None);
         let label = entry.formatted_label(config);
-        let text_w = if label.is_empty() {
+        let raw_text_w = if label.is_empty() {
             0.0
         } else {
-            draw.text_width(&label) * scale
+            draw.text_width(&label)
+        };
+        let text_w = if raw_text_w.is_finite() && raw_text_w > 0.0 {
+            raw_text_w * scale
+        } else {
+            0.0
         };
         let content_w = match (has_icon, !label.is_empty()) {
             (true, true) => icon_size + icon_gap + text_w,
@@ -1009,8 +1074,8 @@ fn draw_notifications(
             (false, true) => text_w,
             (false, false) => 0.0,
         };
-        if content_w <= 0.0 {
-            y += (row_h + row_gap).round();
+        if !content_w.is_finite() || content_w <= 0.0 {
+            y += step_y.round();
             continue;
         }
 
@@ -1028,21 +1093,24 @@ fn draw_notifications(
         } else {
             base_x - slide * slide_distance
         };
+        if !x.is_finite() || !y.is_finite() {
+            y += step_y.round();
+            continue;
+        }
 
         let text_rgb = entry.kind.text_color_rgb(config);
+        let bg_opacity = if config.background_opacity.is_finite() {
+            config.background_opacity.clamp(0.0, 1.0)
+        } else {
+            0.45
+        };
         match config.entry_background {
             EntryBackground::None => {}
             EntryBackground::Chat => {
-                draw.fill(
-                    [x, y, box_w, row_h],
-                    argb(0x000000, alpha * config.background_opacity),
-                );
+                draw.fill([x, y, box_w, row_h], argb(0x000000, alpha * bg_opacity));
             }
             EntryBackground::Pill => {
-                draw.fill(
-                    [x, y, box_w, row_h],
-                    argb(0x080808, alpha * config.background_opacity),
-                );
+                draw.fill([x, y, box_w, row_h], argb(0x080808, alpha * bg_opacity));
                 let accent_x = if config.anchor.is_right() {
                     x + box_w - accent_w
                 } else {
@@ -1081,7 +1149,7 @@ fn draw_notifications(
                 ResolvedIcon::None => {}
                 ResolvedIcon::XpOrb => {
                     let orb_pad = 2.0 * scale;
-                    let orb_size = (icon_size - orb_pad * 2.0).max(2.0);
+                    let orb_size = (icon_size - orb_pad * 2.0).clamp(2.0, icon_size.max(2.0));
                     draw.fill_gradient(
                         [draw_icon_x + orb_pad, icon_y + orb_pad, orb_size, orb_size],
                         argb(0xE8FF66, alpha),
@@ -1124,7 +1192,7 @@ fn draw_notifications(
             }
         }
 
-        y += (row_h + row_gap).round();
+        y += step_y.round();
     }
 }
 
@@ -1144,5 +1212,13 @@ mod tests {
             slug_from_display_name("Iron-Horse Armor"),
             "iron_horse_armor"
         );
+    }
+
+    #[test]
+    fn positive_amount_handles_zero_negative_and_min() {
+        assert_eq!(positive_amount(5, 1), 5);
+        assert_eq!(positive_amount(0, 7), 7);
+        assert_eq!(positive_amount(-3, 4), 4);
+        assert_eq!(positive_amount(i32::MIN, 0), 1);
     }
 }

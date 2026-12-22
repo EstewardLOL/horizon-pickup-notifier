@@ -640,12 +640,12 @@ pub fn normalize_item_id(raw: &str) -> String {
 pub fn parse_color(raw: &str) -> Option<u32> {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
-        return (hex.len() == 6)
+        return (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| u32::from_str_radix(hex, 16).ok())
             .flatten();
     }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return (hex.len() == 6)
+        return (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| u32::from_str_radix(hex, 16).ok())
             .flatten();
     }
@@ -848,7 +848,6 @@ fn collect_toml_statements(input: &str) -> Vec<(usize, String)> {
         if clean.is_empty() {
             continue;
         }
-        // Ignore section headers like `[behavior]`, `[display]`, etc.
         if pending.is_none() && clean.starts_with('[') && clean.ends_with(']') {
             continue;
         }
@@ -987,6 +986,21 @@ mod tests {
         assert!(!parsed.config.draw_icons);
         assert!((parsed.config.scale - MAX_SCALE).abs() < 1e-5);
         assert_eq!(parsed.config.max_entries, MIN_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn handles_malformed_nan_and_non_ascii_safely() {
+        let raw = r##"
+            scale = NaN
+            max_height_ratio = inf
+            default_color = "#12345ñ"
+            ignore_items = ["unterminated
+        "##;
+        let parsed = Config::from_toml(raw);
+        assert!(!parsed.warnings.is_empty());
+        assert!(parsed.config.scale.is_finite());
+        assert!(parsed.config.max_height_ratio.is_finite());
+        assert_eq!(parsed.config.default_color_rgb, 0xFFFFFF);
     }
 
     #[test]

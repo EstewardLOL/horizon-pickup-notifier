@@ -1,0 +1,2872 @@
+==> horizon-mod.toml <==
+id = "pickup_notifier"
+name = "Pick Up Notifier"
+version = "2.1.0"
+description = "Shows picked-up items and counts cleanly in the corner."
+authors = ["ExwrLOL"]
+license = "MIT"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[wasm]
+sha512 = "1cbc2f10cd75b82d5062b8ae802f5590b66e002777a932ee474adab3a6a3a7f3fff94f5f4b99d8f1599f5d6c5c2048f8c3a132a5a795ee4ebb47f2c5de607d92"
+toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
+
+==> Cargo.toml <==
+[package]
+name = "mod-pick_up_notifier"
+version = "0.1.0"
+edition = "2024"
+description = "Client-side Pick Up Notifier mod for Horizon (Minecraft 26.3 in Rust), built as a sandboxed WebAssembly .hmod."
+license = "MIT"
+
+[dependencies]
+# Exact pinned SDK API crate for Nightly 2026-12-20 (c666da0),
+# fetched into .horizon/sdk/ by `cargo horizon-mod`.
+# Do not change this to a version, git, or registry dependency.
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+
+[package.metadata.horizon]
+sdk = "c666da0ce8ba97d5542e9d321d40f9df10455e29"
+==> src/config.rs <==
+//! Pure, game-independent configuration for Pick Up Notifier.
+//!
+//! Serializes to and parses from TOML without external crates so WASM builds
+//! stay minimal, deterministic, and independent of third-party lockfile drift.
+
+/// Default config filename inside Horizon's `config/` directory.
+/// Matches Horizon's `<mod_id>-<kind>.toml` convention for `ConfigKind::Client`.
+pub const CONFIG_FILE_NAME: &str = "pickup_notifier-client.toml";
+
+/// Minimum allowed HUD scale multiplier.
+pub const MIN_SCALE: f32 = 0.5;
+/// Maximum allowed HUD scale multiplier.
+pub const MAX_SCALE: f32 = 3.0;
+/// Minimum allowed icon size in GUI pixels (before HUD scale).
+pub const MIN_ICON_SIZE: f32 = 8.0;
+/// Maximum allowed icon size in GUI pixels (before HUD scale).
+pub const MAX_ICON_SIZE: f32 = 24.0;
+/// Minimum allowed max visible notification count.
+pub const MIN_MAX_ENTRIES: usize = 1;
+/// Maximum allowed max visible notification count.
+pub const MAX_MAX_ENTRIES: usize = 30;
+/// Maximum allowed display duration in seconds.
+pub const MAX_DISPLAY_SECS: f32 = 30.0;
+/// Maximum allowed fade-out duration in seconds.
+pub const MAX_FADE_SECS: f32 = 10.0;
+/// Maximum allowed slide animation duration in seconds.
+pub const MAX_MOVE_SECS: f32 = 2.0;
+/// Minimum fraction of screen height allowed for the notification stack.
+pub const MIN_MAX_HEIGHT_RATIO: f32 = 0.1;
+/// Maximum fraction of screen height allowed for the notification stack.
+pub const MAX_MAX_HEIGHT_RATIO: f32 = 1.0;
+
+/// Screen corner to anchor the notification stack to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Anchor {
+    /// Canonical TOML string value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top_left",
+            Self::TopRight => "top_right",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomRight => "bottom_right",
+        }
+    }
+
+    /// Parse a corner name (case-insensitive, `-` and `_` interchangeable).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "top_left" | "tl" => Some(Self::TopLeft),
+            "top_right" | "tr" => Some(Self::TopRight),
+            "bottom_left" | "bl" => Some(Self::BottomLeft),
+            "bottom_right" | "br" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    /// Whether this anchor aligns entries to the right edge of the screen.
+    pub fn is_right(self) -> bool {
+        matches!(self, Self::TopRight | Self::BottomRight)
+    }
+
+    /// Whether this anchor aligns entries to the bottom edge of the screen.
+    pub fn is_bottom(self) -> bool {
+        matches!(self, Self::BottomLeft | Self::BottomRight)
+    }
+}
+
+/// Background style behind each notification row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryBackground {
+    /// Clean floating text and icons with no backdrop (default Pick Up Notifier look).
+    None,
+    /// Translucent dark chat-style box behind each row.
+    Chat,
+    /// Translucent dark box with a thin rarity/XP colored edge stripe.
+    Pill,
+}
+
+impl EntryBackground {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Chat => "chat",
+            Self::Pill => "pill",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "chat" | "box" => Some(Self::Chat),
+            "pill" | "accent" => Some(Self::Pill),
+            _ => None,
+        }
+    }
+}
+
+/// How picked-up stack counts are displayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayAmount {
+    /// Hide numeric counts.
+    Off,
+    /// Render counts inline with the label (e.g. `3x Chest`).
+    Text,
+}
+
+impl DisplayAmount {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Some(Self::Off),
+            "text" | "true" => Some(Self::Text),
+            _ => None,
+        }
+    }
+}
+
+/// User-configurable options for Pick Up Notifier (modeled after Fuzs's layout).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    // [behavior]
+    /// Merge repeated pickups of the same item/type into one entry and refresh its timer.
+    pub combine_entries: bool,
+    /// Format XP pickups as `+12 XP` instead of `12x Experience`.
+    pub add_experience_values: bool,
+    /// Reserved for hiding notifications while in Creative mode (requires client game-mode API).
+    pub disable_in_creative: bool,
+    /// Seconds each entry stays fully visible before exiting.
+    pub display_time_secs: f32,
+    /// Seconds each entry takes to exit (fade and/or slide out).
+    pub fade_duration_secs: f32,
+    /// Seconds an entry takes to slide in from the anchored screen edge.
+    pub move_duration_secs: f32,
+    /// Slide entries off-screen toward the anchored edge when exiting.
+    pub move_out_of_screen: bool,
+    /// Smoothly fade entry opacity when exiting.
+    pub fade_away: bool,
+    /// Maximum number of visible entries kept on screen at once (1..=30).
+    pub max_entries: usize,
+    /// Maximum fraction of GUI height the notification stack may occupy (0.1..=1.0).
+    pub max_height_ratio: f32,
+    /// Automatically hide the list when the F3 debug overlay takes the same corner.
+    pub hide_under_debug: bool,
+
+    // [display]
+    /// Screen corner where notifications stack.
+    pub anchor: Anchor,
+    /// Horizontal margin in GUI pixels from the anchored edge.
+    pub offset_x: i32,
+    /// Vertical margin in GUI pixels from the anchored edge.
+    pub offset_y: i32,
+    /// Scale multiplier applied to the notification list (0.5..=3.0).
+    pub scale: f32,
+    /// Extra vertical gap in GUI pixels between rows.
+    pub row_spacing: i32,
+    /// Draw item/arrow/XP icons next to labels.
+    pub draw_icons: bool,
+    /// Icon size in GUI pixels before scaling (8..=24).
+    pub icon_size: f32,
+    /// Show the item/entity name in the notification row.
+    pub display_item_name: bool,
+    /// Whether to display pickup counts (`"text"` or `"off"`).
+    pub display_amount: DisplayAmount,
+    /// Show count even for single-item pickups (e.g. `1x Diamond` vs `Diamond`).
+    pub display_single_count: bool,
+    /// Put count before the name (`3x Chest`) when `true`, or after (`Chest x3`) when `false`.
+    pub amount_prefix: bool,
+
+    // [appearance]
+    /// Background style behind each entry (`"none"`, `"chat"`, or `"pill"`).
+    pub entry_background: EntryBackground,
+    /// Opacity of `"chat"` / `"pill"` backgrounds (0.0..=1.0).
+    pub background_opacity: f32,
+    /// Draw vanilla drop shadow behind entry text.
+    pub text_shadow: bool,
+    /// Default RGB color for Common items and when `ignore_rarity = true`.
+    pub default_color_rgb: u32,
+    /// Ignore item rarity colors and always use `default_color`.
+    pub ignore_rarity: bool,
+    /// RGB text/orb color for XP notifications.
+    pub xp_color_rgb: u32,
+
+    // [filters]
+    /// Show picked-up items.
+    pub show_items: bool,
+    /// Show picked-up experience (XP) orbs.
+    pub show_xp: bool,
+    /// Show recovered arrows/tridents.
+    pub show_arrows: bool,
+    /// Item IDs to suppress (e.g. `["minecraft:cobblestone", "dirt"]`).
+    pub ignore_items: Vec<String>,
+    /// Optional whitelist: when non-empty, only listed item IDs are shown.
+    pub allow_items: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            combine_entries: true,
+            add_experience_values: true,
+            disable_in_creative: false,
+            display_time_secs: 4.0,
+            fade_duration_secs: 0.5,
+            move_duration_secs: 0.2,
+            move_out_of_screen: true,
+            fade_away: true,
+            max_entries: 10,
+            max_height_ratio: 0.45,
+            hide_under_debug: true,
+
+            anchor: Anchor::BottomRight,
+            offset_x: 8,
+            offset_y: 20,
+            scale: 1.0,
+            row_spacing: 2,
+            draw_icons: true,
+            icon_size: 12.0,
+            display_item_name: true,
+            display_amount: DisplayAmount::Text,
+            display_single_count: true,
+            amount_prefix: true,
+
+            entry_background: EntryBackground::None,
+            background_opacity: 0.45,
+            text_shadow: true,
+            default_color_rgb: 0xFFFFFF,
+            ignore_rarity: false,
+            xp_color_rgb: 0x80FF20,
+
+            show_items: true,
+            show_xp: true,
+            show_arrows: true,
+            ignore_items: Vec::new(),
+            allow_items: Vec::new(),
+        }
+    }
+}
+
+/// Outcome of parsing a TOML config string.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfigLoadResult {
+    pub config: Config,
+    pub warnings: Vec<String>,
+}
+
+impl Config {
+    /// Default TOML text written when the config file does not exist yet.
+    pub fn default_toml() -> String {
+        Self::default().to_toml()
+    }
+
+    /// Return a copy with numeric values clamped and filter IDs normalized.
+    pub fn normalized(&self) -> Self {
+        let def = Self::default();
+        let clamp_f = |v: f32, min: f32, max: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(min, max)
+            } else {
+                fallback
+            }
+        };
+
+        Self {
+            combine_entries: self.combine_entries,
+            add_experience_values: self.add_experience_values,
+            disable_in_creative: self.disable_in_creative,
+            display_time_secs: clamp_f(
+                self.display_time_secs,
+                0.0,
+                MAX_DISPLAY_SECS,
+                def.display_time_secs,
+            ),
+            fade_duration_secs: clamp_f(
+                self.fade_duration_secs,
+                0.0,
+                MAX_FADE_SECS,
+                def.fade_duration_secs,
+            ),
+            move_duration_secs: clamp_f(
+                self.move_duration_secs,
+                0.0,
+                MAX_MOVE_SECS,
+                def.move_duration_secs,
+            ),
+            move_out_of_screen: self.move_out_of_screen,
+            fade_away: self.fade_away,
+            max_entries: self.max_entries.clamp(MIN_MAX_ENTRIES, MAX_MAX_ENTRIES),
+            max_height_ratio: clamp_f(
+                self.max_height_ratio,
+                MIN_MAX_HEIGHT_RATIO,
+                MAX_MAX_HEIGHT_RATIO,
+                def.max_height_ratio,
+            ),
+            hide_under_debug: self.hide_under_debug,
+
+            anchor: self.anchor,
+            offset_x: self.offset_x.clamp(-1000, 1000),
+            offset_y: self.offset_y.clamp(-1000, 1000),
+            scale: clamp_f(self.scale, MIN_SCALE, MAX_SCALE, def.scale),
+            row_spacing: self.row_spacing.clamp(0, 24),
+            draw_icons: self.draw_icons,
+            icon_size: clamp_f(self.icon_size, MIN_ICON_SIZE, MAX_ICON_SIZE, def.icon_size),
+            display_item_name: self.display_item_name,
+            display_amount: self.display_amount,
+            display_single_count: self.display_single_count,
+            amount_prefix: self.amount_prefix,
+
+            entry_background: self.entry_background,
+            background_opacity: clamp_f(self.background_opacity, 0.0, 1.0, def.background_opacity),
+            text_shadow: self.text_shadow,
+            default_color_rgb: self.default_color_rgb & 0x00FF_FFFF,
+            ignore_rarity: self.ignore_rarity,
+            xp_color_rgb: self.xp_color_rgb & 0x00FF_FFFF,
+
+            show_items: self.show_items,
+            show_xp: self.show_xp,
+            show_arrows: self.show_arrows,
+            ignore_items: normalize_id_list(&self.ignore_items),
+            allow_items: normalize_id_list(&self.allow_items),
+        }
+    }
+
+    /// Returns `true` if `item_id` is allowed through `allow_items` and not in `ignore_items`.
+    pub fn is_item_allowed(&self, item_id: &str) -> bool {
+        let target = normalize_item_id(item_id);
+        if target.is_empty() {
+            return true;
+        }
+        if !self.allow_items.is_empty()
+            && !self
+                .allow_items
+                .iter()
+                .any(|entry| normalize_item_id(entry) == target)
+        {
+            return false;
+        }
+        !self
+            .ignore_items
+            .iter()
+            .any(|entry| normalize_item_id(entry) == target)
+    }
+
+    /// Serialize this config into commented TOML matching Pick Up Notifier's sections.
+    pub fn to_toml(&self) -> String {
+        let cfg = self.normalized();
+        let mut out = String::new();
+        out.push_str("# Pick Up Notifier configuration (config/pickup_notifier-client.toml)\n\n");
+
+        out.push_str("[behavior]\n");
+        out.push_str(&format!("combine_entries = {}\n", cfg.combine_entries));
+        out.push_str(&format!(
+            "add_experience_values = {}\n",
+            cfg.add_experience_values
+        ));
+        out.push_str("# Reserved until Horizon exposes client game-mode reads in WASM\n");
+        out.push_str(&format!(
+            "disable_in_creative = {}\n",
+            cfg.disable_in_creative
+        ));
+        out.push_str(&format!("display_time_secs = {:.2}\n", cfg.display_time_secs));
+        out.push_str(&format!(
+            "fade_duration_secs = {:.2}\n",
+            cfg.fade_duration_secs
+        ));
+        out.push_str(&format!(
+            "move_duration_secs = {:.2}\n",
+            cfg.move_duration_secs
+        ));
+        out.push_str(&format!(
+            "move_out_of_screen = {}\n",
+            cfg.move_out_of_screen
+        ));
+        out.push_str(&format!("fade_away = {}\n", cfg.fade_away));
+        out.push_str(&format!("max_entries = {}\n", cfg.max_entries));
+        out.push_str(&format!("max_height_ratio = {:.2}\n", cfg.max_height_ratio));
+        out.push_str(&format!("hide_under_debug = {}\n\n", cfg.hide_under_debug));
+
+        out.push_str("[display]\n");
+        out.push_str("# top_left | top_right | bottom_left | bottom_right\n");
+        out.push_str(&format!("anchor = \"{}\"\n", cfg.anchor.as_str()));
+        out.push_str(&format!("offset_x = {}\n", cfg.offset_x));
+        out.push_str(&format!("offset_y = {}\n", cfg.offset_y));
+        out.push_str(&format!("scale = {:.2}\n", cfg.scale));
+        out.push_str(&format!("row_spacing = {}\n", cfg.row_spacing));
+        out.push_str(&format!("draw_icons = {}\n", cfg.draw_icons));
+        out.push_str(&format!("icon_size = {:.1}\n", cfg.icon_size));
+        out.push_str(&format!("display_item_name = {}\n", cfg.display_item_name));
+        out.push_str("# text | off\n");
+        out.push_str(&format!(
+            "display_amount = \"{}\"\n",
+            cfg.display_amount.as_str()
+        ));
+        out.push_str(&format!(
+            "display_single_count = {}\n",
+            cfg.display_single_count
+        ));
+        out.push_str(&format!("amount_prefix = {}\n\n", cfg.amount_prefix));
+
+        out.push_str("[appearance]\n");
+        out.push_str("# none | chat | pill\n");
+        out.push_str(&format!(
+            "entry_background = \"{}\"\n",
+            cfg.entry_background.as_str()
+        ));
+        out.push_str(&format!(
+            "background_opacity = {:.2}\n",
+            cfg.background_opacity
+        ));
+        out.push_str(&format!("text_shadow = {}\n", cfg.text_shadow));
+        out.push_str("# Minecraft color name (e.g. \"WHITE\", \"AQUA\") or hex (\"#FFFFFF\")\n");
+        out.push_str(&format!(
+            "default_color = \"{}\"\n",
+            format_color(cfg.default_color_rgb)
+        ));
+        out.push_str(&format!("ignore_rarity = {}\n", cfg.ignore_rarity));
+        out.push_str(&format!(
+            "xp_color = \"{}\"\n\n",
+            format_color(cfg.xp_color_rgb)
+        ));
+
+        out.push_str("[filters]\n");
+        out.push_str(&format!("show_items = {}\n", cfg.show_items));
+        out.push_str(&format!("show_xp = {}\n", cfg.show_xp));
+        out.push_str(&format!("show_arrows = {}\n", cfg.show_arrows));
+        out.push_str(&format!(
+            "ignore_items = {}\n",
+            format_toml_string_array(&cfg.ignore_items)
+        ));
+        out.push_str("# If non-empty, only listed item IDs are shown\n");
+        out.push_str(&format!(
+            "allow_items = {}\n",
+            format_toml_string_array(&cfg.allow_items)
+        ));
+        out
+    }
+
+    /// Parse TOML text into a [`Config`], keeping defaults for missing or invalid keys.
+    pub fn from_toml(input: &str) -> ConfigLoadResult {
+        let mut config = Self::default();
+        let mut warnings = Vec::new();
+        let statements = collect_toml_statements(input);
+
+        for (line_no, statement) in statements {
+            let Some((raw_key, raw_val)) = statement.split_once('=') else {
+                warnings.push(format!("line {line_no}: expected `key = value`"));
+                continue;
+            };
+            let key = raw_key.trim();
+            let val = raw_val.trim();
+
+            match key {
+                "combine_entries" | "merge_pickups" => match parse_bool(val) {
+                    Some(v) => config.combine_entries = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "add_experience_values" => match parse_bool(val) {
+                    Some(v) => config.add_experience_values = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "disable_in_creative" => match parse_bool(val) {
+                    Some(v) => config.disable_in_creative = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "display_time_secs" | "display_duration_secs" => match parse_non_neg_f32(val) {
+                    Some(v) => config.display_time_secs = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "fade_duration_secs" => match parse_non_neg_f32(val) {
+                    Some(v) => config.fade_duration_secs = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "move_duration_secs" => match parse_non_neg_f32(val) {
+                    Some(v) => config.move_duration_secs = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "move_out_of_screen" => match parse_bool(val) {
+                    Some(v) => config.move_out_of_screen = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "fade_away" => match parse_bool(val) {
+                    Some(v) => config.fade_away = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "max_entries" => match val.replace('_', "").parse::<usize>() {
+                    Ok(v) => config.max_entries = v,
+                    Err(_) => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "max_height_ratio" => match parse_non_neg_f32(val) {
+                    Some(v) => config.max_height_ratio = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "hide_under_debug" => match parse_bool(val) {
+                    Some(v) => config.hide_under_debug = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "anchor" | "screen_corner" => {
+                    match parse_toml_string(val).and_then(|s| Anchor::parse(&s)) {
+                        Some(anchor) => config.anchor = anchor,
+                        None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                    }
+                }
+                "offset_x" => match val.replace('_', "").parse::<i32>() {
+                    Ok(v) => config.offset_x = v,
+                    Err(_) => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "offset_y" => match val.replace('_', "").parse::<i32>() {
+                    Ok(v) => config.offset_y = v,
+                    Err(_) => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "scale" => match val.replace('_', "").parse::<f32>() {
+                    Ok(v) if v.is_finite() => config.scale = v,
+                    _ => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "row_spacing" => match val.replace('_', "").parse::<i32>() {
+                    Ok(v) => config.row_spacing = v,
+                    Err(_) => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "draw_icons" | "show_icons" | "draw_sprites" => match parse_bool(val) {
+                    Some(v) => config.draw_icons = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "icon_size" => match parse_non_neg_f32(val) {
+                    Some(v) => config.icon_size = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "display_item_name" => match parse_bool(val) {
+                    Some(v) => config.display_item_name = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "display_amount" => {
+                    match parse_toml_string(val).and_then(|s| DisplayAmount::parse(&s)) {
+                        Some(mode) => config.display_amount = mode,
+                        None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                    }
+                }
+                "display_single_count" => match parse_bool(val) {
+                    Some(v) => config.display_single_count = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "amount_prefix" => match parse_bool(val) {
+                    Some(v) => config.amount_prefix = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "entry_background" => {
+                    match parse_toml_string(val).and_then(|s| EntryBackground::parse(&s)) {
+                        Some(bg) => config.entry_background = bg,
+                        None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                    }
+                }
+                "show_background" => match parse_bool(val) {
+                    Some(true) => config.entry_background = EntryBackground::Pill,
+                    Some(false) => config.entry_background = EntryBackground::None,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "background_opacity" => match parse_non_neg_f32(val) {
+                    Some(v) => config.background_opacity = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "text_shadow" => match parse_bool(val) {
+                    Some(v) => config.text_shadow = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "default_color" => {
+                    match parse_toml_string(val).and_then(|s| parse_color(&s)) {
+                        Some(rgb) => config.default_color_rgb = rgb,
+                        None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                    }
+                }
+                "ignore_rarity" => match parse_bool(val) {
+                    Some(v) => config.ignore_rarity = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "xp_color" => match parse_toml_string(val).and_then(|s| parse_color(&s)) {
+                    Some(rgb) => config.xp_color_rgb = rgb,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "show_items" => match parse_bool(val) {
+                    Some(v) => config.show_items = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "show_xp" => match parse_bool(val) {
+                    Some(v) => config.show_xp = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "show_arrows" => match parse_bool(val) {
+                    Some(v) => config.show_arrows = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "ignore_items" => match parse_string_array(val) {
+                    Ok(items) => config.ignore_items = items,
+                    Err(err) => {
+                        warnings.push(format!("line {line_no}: invalid ignore_items ({err})"))
+                    }
+                },
+                "allow_items" => match parse_string_array(val) {
+                    Ok(items) => config.allow_items = items,
+                    Err(err) => {
+                        warnings.push(format!("line {line_no}: invalid allow_items ({err})"))
+                    }
+                },
+                other => warnings.push(format!("line {line_no}: unknown key `{other}`")),
+            }
+        }
+
+        ConfigLoadResult {
+            config: config.normalized(),
+            warnings,
+        }
+    }
+}
+
+/// Normalize an item ID to lowercase `namespace:path`, defaulting to `minecraft:`.
+pub fn normalize_item_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains(':') {
+        trimmed
+    } else {
+        format!("minecraft:{trimmed}")
+    }
+}
+
+/// Parse a Minecraft chat color name or `#RRGGBB` / `0xRRGGBB` hex string.
+pub fn parse_color(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        return (hex.len() == 6)
+            .then(|| u32::from_str_radix(hex, 16).ok())
+            .flatten();
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return (hex.len() == 6)
+            .then(|| u32::from_str_radix(hex, 16).ok())
+            .flatten();
+    }
+    match s.to_ascii_uppercase().replace('-', "_").as_str() {
+        "BLACK" => Some(0x000000),
+        "DARK_BLUE" => Some(0x0000AA),
+        "DARK_GREEN" => Some(0x00AA00),
+        "DARK_AQUA" => Some(0x00AAAA),
+        "DARK_RED" => Some(0xAA0000),
+        "DARK_PURPLE" => Some(0xAA00AA),
+        "GOLD" => Some(0xFFAA00),
+        "GRAY" | "GREY" => Some(0xAAAAAA),
+        "DARK_GRAY" | "DARK_GREY" => Some(0x555555),
+        "BLUE" => Some(0x5555FF),
+        "GREEN" => Some(0x55FF55),
+        "AQUA" => Some(0x55FFFF),
+        "RED" => Some(0xFF5555),
+        "LIGHT_PURPLE" => Some(0xFF55FF),
+        "YELLOW" => Some(0xFFFF55),
+        "WHITE" => Some(0xFFFFFF),
+        _ => None,
+    }
+}
+
+/// Format an RGB value as a known Minecraft color name or `#RRGGBB`.
+pub fn format_color(rgb: u32) -> String {
+    match rgb & 0x00FF_FFFF {
+        0x000000 => "BLACK".to_string(),
+        0x0000AA => "DARK_BLUE".to_string(),
+        0x00AA00 => "DARK_GREEN".to_string(),
+        0x00AAAA => "DARK_AQUA".to_string(),
+        0xAA0000 => "DARK_RED".to_string(),
+        0xAA00AA => "DARK_PURPLE".to_string(),
+        0xFFAA00 => "GOLD".to_string(),
+        0xAAAAAA => "GRAY".to_string(),
+        0x555555 => "DARK_GRAY".to_string(),
+        0x5555FF => "BLUE".to_string(),
+        0x55FF55 => "GREEN".to_string(),
+        0x55FFFF => "AQUA".to_string(),
+        0xFF5555 => "RED".to_string(),
+        0xFF55FF => "LIGHT_PURPLE".to_string(),
+        0xFFFF55 => "YELLOW".to_string(),
+        0xFFFFFF => "WHITE".to_string(),
+        other => format!("#{other:06X}"),
+    }
+}
+
+fn normalize_id_list(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let id = normalize_item_id(entry);
+        if !id.is_empty() && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn format_toml_string_array(items: &[String]) -> String {
+    if items.is_empty() {
+        return "[]".to_string();
+    }
+    let escaped: Vec<String> = items
+        .iter()
+        .map(|id| format!("\"{}\"", escape_toml_string(id)))
+        .collect();
+    format!("[{}]", escaped.join(", "))
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_non_neg_f32(raw: &str) -> Option<f32> {
+    let v = raw.replace('_', "").parse::<f32>().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+fn escape_toml_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let quote = bytes[0];
+    if (quote != b'"' && quote != b'\'') || bytes[bytes.len() - 1] != quote {
+        return None;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    if quote == b'\'' {
+        return Some(inner.to_string());
+    }
+
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn parse_string_array(raw: &str) -> Result<Vec<String>, &'static str> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err("expected `[` ... `]`");
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+
+    for (idx, ch) in inner.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == ',' {
+            let segment = inner[start..idx].trim();
+            if !segment.is_empty() {
+                let parsed = parse_toml_string(segment).ok_or("expected quoted item ID")?;
+                items.push(parsed);
+            }
+            start = idx + 1;
+        }
+    }
+    if in_quote.is_some() {
+        return Err("unterminated string");
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        let parsed = parse_toml_string(tail).ok_or("expected quoted item ID")?;
+        items.push(parsed);
+    }
+    Ok(items)
+}
+
+/// Strip `#` comments outside quoted strings.
+fn strip_inline_comment(line: &str) -> &str {
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+/// Join multi-line `[...]` array assignments into single logical statements.
+fn collect_toml_statements(input: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut pending: Option<(usize, String)> = None;
+    let mut bracket_depth: i32 = 0;
+
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let clean = strip_inline_comment(raw_line).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        // Ignore section headers like `[behavior]`, `[display]`, etc.
+        if pending.is_none() && clean.starts_with('[') && clean.ends_with(']') {
+            continue;
+        }
+
+        bracket_depth += bracket_delta(clean);
+        if let Some((start_line, mut buf)) = pending.take() {
+            buf.push(' ');
+            buf.push_str(clean);
+            if bracket_depth <= 0 {
+                bracket_depth = 0;
+                out.push((start_line, buf));
+            } else {
+                pending = Some((start_line, buf));
+            }
+        } else if bracket_depth > 0 {
+            pending = Some((line_no, clean.to_string()));
+        } else {
+            bracket_depth = 0;
+            out.push((line_no, clean.to_string()));
+        }
+    }
+
+    if let Some((start_line, buf)) = pending {
+        out.push((start_line, buf));
+    }
+    out
+}
+
+fn bracket_delta(segment: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in segment.chars() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == '[' {
+            delta += 1;
+        } else if ch == ']' {
+            delta -= 1;
+        }
+    }
+    delta
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_round_trip_without_warnings() {
+        let default = Config::default();
+        let toml = default.to_toml();
+        let parsed = Config::from_toml(&toml);
+        assert!(parsed.warnings.is_empty(), "warnings: {:?}", parsed.warnings);
+        assert_eq!(parsed.config, default);
+        assert_eq!(default.entry_background, EntryBackground::None);
+        assert_eq!(default.anchor, Anchor::BottomRight);
+        assert!(default.amount_prefix);
+        assert!(default.move_out_of_screen);
+    }
+
+    #[test]
+    fn parses_sections_colors_and_filters() {
+        let raw = r##"
+            [behavior]
+            combine_entries = false
+            move_duration_secs = 0.35
+            move_out_of_screen = false
+            fade_away = false
+            max_entries = 12
+
+            [display]
+            anchor = "top-left"
+            offset_x = 12
+            offset_y = 16
+            scale = 1.25
+            display_amount = "off"
+            display_single_count = false
+            amount_prefix = false
+
+            [appearance]
+            entry_background = "chat"
+            default_color = "#55AAFF"
+            ignore_rarity = true
+            xp_color = "YELLOW"
+
+            [filters]
+            ignore_items = ["cobblestone", "minecraft:dirt", "DIRT"]
+            allow_items = ["diamond", "cobblestone"]
+        "##;
+        let parsed = Config::from_toml(raw);
+        assert!(parsed.warnings.is_empty(), "warnings: {:?}", parsed.warnings);
+        let cfg = parsed.config;
+        assert!(!cfg.combine_entries);
+        assert!((cfg.move_duration_secs - 0.35).abs() < 1e-5);
+        assert!(!cfg.move_out_of_screen);
+        assert!(!cfg.fade_away);
+        assert_eq!(cfg.max_entries, 12);
+        assert_eq!(cfg.anchor, Anchor::TopLeft);
+        assert_eq!(cfg.display_amount, DisplayAmount::Off);
+        assert!(!cfg.display_single_count);
+        assert!(!cfg.amount_prefix);
+        assert_eq!(cfg.entry_background, EntryBackground::Chat);
+        assert_eq!(cfg.default_color_rgb, 0x55AAFF);
+        assert!(cfg.ignore_rarity);
+        assert_eq!(cfg.xp_color_rgb, 0xFFFF55);
+        assert!(cfg.is_item_allowed("minecraft:diamond"));
+        assert!(!cfg.is_item_allowed("minecraft:cobblestone"));
+        assert!(!cfg.is_item_allowed("minecraft:stone"));
+    }
+
+    #[test]
+    fn supports_legacy_aliases_and_clamps_ranges() {
+        let raw = r#"
+            merge_pickups = false
+            display_duration_secs = 2.5
+            show_background = true
+            show_icons = false
+            scale = 99.0
+            max_entries = 0
+            unknown_key = true
+        "#;
+        let parsed = Config::from_toml(raw);
+        assert_eq!(parsed.warnings.len(), 1);
+        assert!(!parsed.config.combine_entries);
+        assert!((parsed.config.display_time_secs - 2.5).abs() < 1e-5);
+        assert_eq!(parsed.config.entry_background, EntryBackground::Pill);
+        assert!(!parsed.config.draw_icons);
+        assert!((parsed.config.scale - MAX_SCALE).abs() < 1e-5);
+        assert_eq!(parsed.config.max_entries, MIN_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn color_parser_accepts_names_and_hex() {
+        assert_eq!(parse_color("aqua"), Some(0x55FFFF));
+        assert_eq!(parse_color("LIGHT_PURPLE"), Some(0xFF55FF));
+        assert_eq!(parse_color("#80ff20"), Some(0x80FF20));
+        assert_eq!(parse_color("0xFFAA00"), Some(0xFFAA00));
+        assert_eq!(parse_color("not_a_color"), None);
+        assert_eq!(format_color(0x55FFFF), "AQUA");
+        assert_eq!(format_color(0x123456), "#123456");
+    }
+}
+==> src/lib.rs <==
+//! Client-side Pick Up Notifier mod for Horizon (Minecraft 26.3 in Rust),
+//! built as a sandboxed WebAssembly `.hmod`.
+
+pub mod config;
+pub mod tracker;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use mod_api::{
+    self, ClientHost, ClientLevelUnloadEvent, ClientTakeItemEntityEvent, ClientTickPostEvent,
+    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, Corner, DrawContext,
+    HostSide, Hooks, Identifier, ItemKey, ItemRarity as ApiRarity, ItemResource, ItemStack,
+    RegisterConfigsEvent, Registrar, RegistrationContext, RenderGuiPostEvent, SettingChangedEvent,
+    SettingSpec, SettingValue,
+};
+
+use crate::config::{Anchor, CONFIG_FILE_NAME, Config, DisplayAmount, EntryBackground};
+use crate::tracker::{
+    ItemRarity, NotificationEntry, PickupEvent, PickupKind, PickupTracker, argb,
+    rarity_for_item_id,
+};
+
+/// Must match `id` in `horizon-mod.toml`.
+const MOD_ID: &str = "pickup_notifier";
+
+const CAT_BEHAVIOR: &str = "pickup_notifier.category.behavior";
+const CAT_DISPLAY: &str = "pickup_notifier.category.display";
+const CAT_APPEARANCE: &str = "pickup_notifier.category.appearance";
+const CAT_FILTERS: &str = "pickup_notifier.category.filters";
+
+#[derive(Default)]
+struct ModState {
+    config: Config,
+    tracker: PickupTracker,
+    /// Single-item snapshots keyed by `NotificationEntry::seq` for glint/dye/trim icons.
+    icon_stacks: HashMap<u64, ItemStack>,
+    synced_host_settings: bool,
+    logged_first_render: bool,
+    logged_first_draw: bool,
+}
+
+impl ModState {
+    fn prune_icon_stacks(&mut self) {
+        let active: HashSet<u64> = self
+            .tracker
+            .visible_entries(self.config.anchor)
+            .into_iter()
+            .map(|entry| entry.seq)
+            .collect();
+        self.icon_stacks.retain(|seq, _| active.contains(seq));
+    }
+}
+
+#[derive(Default)]
+pub struct PickUpNotifier {
+    state: Mutex<ModState>,
+}
+
+impl PickUpNotifier {
+    fn apply_config(&self, file: &ConfigFile) {
+        if file.mod_id != MOD_ID || file.kind != ConfigKind::Client {
+            return;
+        }
+        let parsed = Config::from_toml(&file.text);
+        for warning in &parsed.warnings {
+            eprintln!("[{MOD_ID}] config warning: {warning}");
+        }
+        let cfg = parsed.config.clone();
+        if let Ok(mut state) = self.state.lock() {
+            if state.synced_host_settings {
+                state.config.ignore_items = parsed.config.ignore_items;
+                state.config.allow_items = parsed.config.allow_items;
+                state.config.disable_in_creative = parsed.config.disable_in_creative;
+            } else {
+                state.config = parsed.config;
+            }
+        }
+        eprintln!(
+            "[{MOD_ID}] config loaded: file={} anchor={} bg={} max={} scale={:.2} icons={}",
+            file.file,
+            cfg.anchor.as_str(),
+            cfg.entry_background.as_str(),
+            cfg.max_entries,
+            cfg.scale,
+            cfg.draw_icons
+        );
+    }
+
+    fn sync_settings_from_host(&self, host: &dyn ClientHost) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let cfg = &mut state.config;
+
+        if let Some(v) = host.setting_bool("combine_entries") {
+            cfg.combine_entries = v;
+        }
+        if let Some(v) = host.setting_bool("add_experience_values") {
+            cfg.add_experience_values = v;
+        }
+        if let Some(v) = host.setting_f64("display_time_secs") {
+            cfg.display_time_secs = v as f32;
+        }
+        if let Some(v) = host.setting_f64("fade_duration_secs") {
+            cfg.fade_duration_secs = v as f32;
+        }
+        if let Some(v) = host.setting_f64("move_duration_secs") {
+            cfg.move_duration_secs = v as f32;
+        }
+        if let Some(v) = host.setting_bool("move_out_of_screen") {
+            cfg.move_out_of_screen = v;
+        }
+        if let Some(v) = host.setting_bool("fade_away") {
+            cfg.fade_away = v;
+        }
+        if let Some(v) = host.setting_f64("max_entries") {
+            cfg.max_entries = v.round().max(1.0) as usize;
+        }
+        if let Some(v) = host.setting_f64("max_height_ratio") {
+            cfg.max_height_ratio = v as f32;
+        }
+        if let Some(v) = host.setting_bool("hide_under_debug") {
+            cfg.hide_under_debug = v;
+        }
+
+        if let Some(idx) = host.setting_choice("anchor") {
+            cfg.anchor = anchor_from_index(idx);
+        }
+        if let Some(v) = host.setting_f64("offset_x") {
+            cfg.offset_x = v.round() as i32;
+        }
+        if let Some(v) = host.setting_f64("offset_y") {
+            cfg.offset_y = v.round() as i32;
+        }
+        if let Some(v) = host.setting_f64("scale") {
+            cfg.scale = v as f32;
+        }
+        if let Some(v) = host.setting_f64("row_spacing") {
+            cfg.row_spacing = v.round() as i32;
+        }
+        if let Some(v) = host.setting_bool("draw_icons") {
+            cfg.draw_icons = v;
+        }
+        if let Some(v) = host.setting_f64("icon_size") {
+            cfg.icon_size = v as f32;
+        }
+        if let Some(v) = host.setting_bool("display_item_name") {
+            cfg.display_item_name = v;
+        }
+        if let Some(idx) = host.setting_choice("display_amount") {
+            cfg.display_amount = display_amount_from_index(idx);
+        }
+        if let Some(v) = host.setting_bool("display_single_count") {
+            cfg.display_single_count = v;
+        }
+        if let Some(v) = host.setting_bool("amount_prefix") {
+            cfg.amount_prefix = v;
+        }
+
+        if let Some(idx) = host.setting_choice("entry_background") {
+            cfg.entry_background = background_from_index(idx);
+        }
+        if let Some(v) = host.setting_f64("background_opacity") {
+            cfg.background_opacity = v as f32;
+        }
+        if let Some(v) = host.setting_bool("text_shadow") {
+            cfg.text_shadow = v;
+        }
+        if let Some(rgb) = host.setting_color("default_color") {
+            cfg.default_color_rgb = rgb & 0x00FF_FFFF;
+        }
+        if let Some(v) = host.setting_bool("ignore_rarity") {
+            cfg.ignore_rarity = v;
+        }
+        if let Some(rgb) = host.setting_color("xp_color") {
+            cfg.xp_color_rgb = rgb & 0x00FF_FFFF;
+        }
+
+        if let Some(v) = host.setting_bool("show_items") {
+            cfg.show_items = v;
+        }
+        if let Some(v) = host.setting_bool("show_xp") {
+            cfg.show_xp = v;
+        }
+        if let Some(v) = host.setting_bool("show_arrows") {
+            cfg.show_arrows = v;
+        }
+
+        state.config = state.config.normalized();
+        state.synced_host_settings = true;
+    }
+
+    fn record_pickup(&self, pickup: PickupEvent, icon_stack: Option<ItemStack>, source: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            let config = state.config.clone();
+            let has_stack = icon_stack.is_some();
+            let recorded = state.tracker.record(pickup.clone(), &config);
+            if recorded
+                && let Some(stack) = icon_stack
+                && let Some(latest_seq) = state
+                    .tracker
+                    .visible_entries(config.anchor)
+                    .into_iter()
+                    .map(|entry| entry.seq)
+                    .max()
+            {
+                state.icon_stacks.insert(latest_seq, stack);
+            }
+            if recorded {
+                state.prune_icon_stacks();
+            }
+            eprintln!(
+                "[{MOD_ID}] pickup ({source}): id={:?} name={} x{} stack={} -> recorded={recorded} active={}",
+                pickup.kind.item_id(),
+                pickup.kind.display_name(),
+                pickup.count,
+                has_stack,
+                state.tracker.len()
+            );
+        }
+    }
+}
+
+fn anchor_from_index(idx: u32) -> Anchor {
+    match idx {
+        0 => Anchor::TopLeft,
+        1 => Anchor::TopRight,
+        2 => Anchor::BottomLeft,
+        _ => Anchor::BottomRight,
+    }
+}
+
+fn display_amount_from_index(idx: u32) -> DisplayAmount {
+    match idx {
+        1 => DisplayAmount::Off,
+        _ => DisplayAmount::Text,
+    }
+}
+
+fn background_from_index(idx: u32) -> EntryBackground {
+    match idx {
+        1 => EntryBackground::Chat,
+        2 => EntryBackground::Pill,
+        _ => EntryBackground::None,
+    }
+}
+
+fn to_api_corner(anchor: Anchor) -> Corner {
+    match anchor {
+        Anchor::TopLeft => Corner::TopLeft,
+        Anchor::TopRight => Corner::TopRight,
+        Anchor::BottomLeft => Corner::BottomLeft,
+        Anchor::BottomRight => Corner::BottomRight,
+    }
+}
+
+fn map_api_rarity(rarity: ApiRarity, item_id: &str) -> ItemRarity {
+    match rarity {
+        ApiRarity::Common => ItemRarity::Common,
+        ApiRarity::Uncommon => ItemRarity::Uncommon,
+        ApiRarity::Rare => ItemRarity::Rare,
+        ApiRarity::Epic => ItemRarity::Epic,
+        _ => rarity_for_item_id(item_id),
+    }
+}
+
+fn add_setting(registrar: &mut dyn Registrar, category: &str, spec: SettingSpec) {
+    let key = spec.key.clone();
+    if let Err(err) = registrar.register_setting(spec) {
+        eprintln!("[{MOD_ID}] failed to register setting `{key}`: {err}");
+        return;
+    }
+    if let Err(err) = registrar.categorize_setting(&key, category) {
+        eprintln!("[{MOD_ID}] failed to categorize setting `{key}`: {err}");
+    }
+}
+
+/// Remove legacy Minecraft `§x` formatting codes from display names.
+pub fn strip_formatting_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '§' {
+            let _ = chars.next();
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Convert a display name like `"Ender Pearl"` into `"ender_pearl"`.
+pub fn slug_from_display_name(raw_name: &str) -> String {
+    let cleaned = strip_formatting_codes(raw_name);
+    let mut slug = String::new();
+    let mut last_underscore = false;
+    for ch in cleaned.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_underscore = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_')
+            && !slug.is_empty()
+            && !last_underscore
+        {
+            slug.push('_');
+            last_underscore = true;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    slug
+}
+
+/// Resolve a real registry item ID from a client entity's display name when `stack` is absent.
+/// Falls back to a unique `pickup_unknown:<slug>` ID so distinct items never merge together.
+fn resolve_item_id_from_name(host: &dyn ClientHost, raw_name: &str) -> String {
+    let cleaned = strip_formatting_codes(raw_name);
+    let trimmed = cleaned.trim();
+    if trimmed.contains(':') {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Ok(ident) = Identifier::parse(&lower)
+            && host.item_key(&ident).is_some()
+        {
+            return lower;
+        }
+    }
+    let slug = slug_from_display_name(trimmed);
+    if !slug.is_empty() {
+        let candidate = format!("minecraft:{slug}");
+        if let Ok(ident) = Identifier::parse(&candidate)
+            && host.item_key(&ident).is_some()
+        {
+            return candidate;
+        }
+        return format!("pickup_unknown:{slug}");
+    }
+    "pickup_unknown:item".to_string()
+}
+
+fn item_pickup_from_entity(
+    host: &mut dyn ClientHost,
+    event: &ClientTakeItemEntityEvent,
+) -> (Option<PickupEvent>, Option<ItemStack>, &'static str) {
+    if let Some(item_entity) = host.item_entity(event.collected)
+        && let Some(stack) = item_entity.stack(host)
+    {
+        let item_id = stack.item().id(host);
+        let count = if event.amount > 0 {
+            event.amount.unsigned_abs()
+        } else {
+            stack.count().max(1)
+        };
+        let resource = ItemResource::of(&stack);
+        let rarity = map_api_rarity(resource.rarity(host), &item_id);
+        let custom_name = stack.display_name_plain(host);
+        let icon_stack = resource.to_stack(1);
+        return (
+            Some(PickupEvent::new(
+                PickupKind::item(&item_id, custom_name.as_deref(), rarity),
+                count,
+            )),
+            icon_stack,
+            "item_stack",
+        );
+    }
+
+    // Fallback when Horizon's client does not expose `ItemEntityRef::stack` directly:
+    // resolve the real registry ID from the entity's display name so icons, rarity colors,
+    // filters, and per-item merging all stay accurate.
+    let raw_name = event
+        .collected
+        .name(host)
+        .map(|s| strip_formatting_codes(&s))
+        .unwrap_or_default();
+    let trimmed_name = raw_name.trim();
+    let resolved_id = resolve_item_id_from_name(host, trimmed_name);
+    let rarity = rarity_for_item_id(&resolved_id);
+    let display_name = (!trimmed_name.is_empty()).then_some(trimmed_name);
+    let count = event.amount.max(1).unsigned_abs();
+    let source = if resolved_id.starts_with("pickup_unknown:") {
+        "name_unknown"
+    } else {
+        "name_resolved"
+    };
+
+    (
+        Some(PickupEvent::new(
+            PickupKind::item(&resolved_id, display_name, rarity),
+            count,
+        )),
+        None,
+        source,
+    )
+}
+
+#[mod_api::horizon_mod]
+impl Hooks for PickUpNotifier {
+    fn register(&self, registrar: &mut dyn Registrar, _cx: &RegistrationContext) {
+        // [behavior]
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle(
+                "combine_entries",
+                "pickup_notifier.setting.combine_entries",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.combine_entries.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle(
+                "add_experience_values",
+                "pickup_notifier.setting.add_experience_values",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.add_experience_values.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "display_time_secs",
+                "pickup_notifier.setting.display_time_secs",
+                0.5,
+                15.0,
+                0.5,
+                4.0,
+            )
+            .tooltip("pickup_notifier.setting.display_time_secs.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "fade_duration_secs",
+                "pickup_notifier.setting.fade_duration_secs",
+                0.0,
+                3.0,
+                0.1,
+                0.5,
+            )
+            .tooltip("pickup_notifier.setting.fade_duration_secs.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "move_duration_secs",
+                "pickup_notifier.setting.move_duration_secs",
+                0.0,
+                1.0,
+                0.05,
+                0.2,
+            )
+            .tooltip("pickup_notifier.setting.move_duration_secs.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle(
+                "move_out_of_screen",
+                "pickup_notifier.setting.move_out_of_screen",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.move_out_of_screen.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle("fade_away", "pickup_notifier.setting.fade_away", true)
+                .tooltip("pickup_notifier.setting.fade_away.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "max_entries",
+                "pickup_notifier.setting.max_entries",
+                1.0,
+                30.0,
+                1.0,
+                10.0,
+            )
+            .tooltip("pickup_notifier.setting.max_entries.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::range(
+                "max_height_ratio",
+                "pickup_notifier.setting.max_height_ratio",
+                0.1,
+                1.0,
+                0.05,
+                0.45,
+            )
+            .tooltip("pickup_notifier.setting.max_height_ratio.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_BEHAVIOR,
+            SettingSpec::toggle(
+                "hide_under_debug",
+                "pickup_notifier.setting.hide_under_debug",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.hide_under_debug.tooltip"),
+        );
+
+        // [display]
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::choice(
+                "anchor",
+                "pickup_notifier.setting.anchor",
+                [
+                    "pickup_notifier.anchor.top_left",
+                    "pickup_notifier.anchor.top_right",
+                    "pickup_notifier.anchor.bottom_left",
+                    "pickup_notifier.anchor.bottom_right",
+                ],
+                3,
+            )
+            .tooltip("pickup_notifier.setting.anchor.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "offset_x",
+                "pickup_notifier.setting.offset_x",
+                0.0,
+                200.0,
+                1.0,
+                8.0,
+            )
+            .tooltip("pickup_notifier.setting.offset_x.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "offset_y",
+                "pickup_notifier.setting.offset_y",
+                0.0,
+                200.0,
+                1.0,
+                20.0,
+            )
+            .tooltip("pickup_notifier.setting.offset_y.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "scale",
+                "pickup_notifier.setting.scale",
+                0.5,
+                3.0,
+                0.1,
+                1.0,
+            )
+            .tooltip("pickup_notifier.setting.scale.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "row_spacing",
+                "pickup_notifier.setting.row_spacing",
+                0.0,
+                12.0,
+                1.0,
+                2.0,
+            )
+            .tooltip("pickup_notifier.setting.row_spacing.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::toggle("draw_icons", "pickup_notifier.setting.draw_icons", true)
+                .tooltip("pickup_notifier.setting.draw_icons.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::range(
+                "icon_size",
+                "pickup_notifier.setting.icon_size",
+                8.0,
+                24.0,
+                1.0,
+                12.0,
+            )
+            .tooltip("pickup_notifier.setting.icon_size.tooltip"),
+        );
+        let _ = registrar.show_setting_when_choice(
+            "icon_size",
+            "draw_icons",
+            SettingValue::Toggle(true),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::toggle(
+                "display_item_name",
+                "pickup_notifier.setting.display_item_name",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.display_item_name.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::choice(
+                "display_amount",
+                "pickup_notifier.setting.display_amount",
+                [
+                    "pickup_notifier.display_amount.text",
+                    "pickup_notifier.display_amount.off",
+                ],
+                0,
+            )
+            .tooltip("pickup_notifier.setting.display_amount.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::toggle(
+                "display_single_count",
+                "pickup_notifier.setting.display_single_count",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.display_single_count.tooltip"),
+        );
+        let _ = registrar.show_setting_when_choice(
+            "display_single_count",
+            "display_amount",
+            SettingValue::Choice(0),
+        );
+        add_setting(
+            registrar,
+            CAT_DISPLAY,
+            SettingSpec::toggle(
+                "amount_prefix",
+                "pickup_notifier.setting.amount_prefix",
+                true,
+            )
+            .tooltip("pickup_notifier.setting.amount_prefix.tooltip"),
+        );
+        let _ = registrar.show_setting_when_choice(
+            "amount_prefix",
+            "display_amount",
+            SettingValue::Choice(0),
+        );
+
+        // [appearance]
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::choice(
+                "entry_background",
+                "pickup_notifier.setting.entry_background",
+                [
+                    "pickup_notifier.entry_background.none",
+                    "pickup_notifier.entry_background.chat",
+                    "pickup_notifier.entry_background.pill",
+                ],
+                0,
+            )
+            .tooltip("pickup_notifier.setting.entry_background.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::range(
+                "background_opacity",
+                "pickup_notifier.setting.background_opacity",
+                0.0,
+                1.0,
+                0.05,
+                0.45,
+            )
+            .tooltip("pickup_notifier.setting.background_opacity.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::toggle("text_shadow", "pickup_notifier.setting.text_shadow", true)
+                .tooltip("pickup_notifier.setting.text_shadow.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::color(
+                "default_color",
+                "pickup_notifier.setting.default_color",
+                0xFFFFFF,
+            )
+            .tooltip("pickup_notifier.setting.default_color.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::toggle(
+                "ignore_rarity",
+                "pickup_notifier.setting.ignore_rarity",
+                false,
+            )
+            .tooltip("pickup_notifier.setting.ignore_rarity.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_APPEARANCE,
+            SettingSpec::color("xp_color", "pickup_notifier.setting.xp_color", 0x80FF20)
+                .tooltip("pickup_notifier.setting.xp_color.tooltip"),
+        );
+
+        // [filters]
+        add_setting(
+            registrar,
+            CAT_FILTERS,
+            SettingSpec::toggle("show_items", "pickup_notifier.setting.show_items", true)
+                .tooltip("pickup_notifier.setting.show_items.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_FILTERS,
+            SettingSpec::toggle("show_xp", "pickup_notifier.setting.show_xp", true)
+                .tooltip("pickup_notifier.setting.show_xp.tooltip"),
+        );
+        add_setting(
+            registrar,
+            CAT_FILTERS,
+            SettingSpec::toggle("show_arrows", "pickup_notifier.setting.show_arrows", true)
+                .tooltip("pickup_notifier.setting.show_arrows.tooltip"),
+        );
+    }
+
+    fn setting_changed(&self, host: &mut dyn ClientHost, event: &mut SettingChangedEvent<'_>) {
+        if event.mod_id != MOD_ID {
+            return;
+        }
+        self.sync_settings_from_host(host);
+        eprintln!("[{MOD_ID}] setting updated: `{}`", event.key);
+    }
+
+    fn register_configs(&self, _host: HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
+        event.configs.push(mod_api::Config::new(
+            MOD_ID,
+            ConfigKind::Client,
+            &Config::default_toml(),
+        ));
+        eprintln!(
+            "[{MOD_ID}] init: registered client config `{CONFIG_FILE_NAME}` (hooks: register, setting_changed, client_take_item_entity, client_tick_post, render_gui_post)"
+        );
+    }
+
+    fn config_loading(&self, _host: HostSide<'_>, event: &mut ConfigLoadingEvent<'_>) {
+        self.apply_config(event.config);
+    }
+
+    fn config_reloading(&self, _host: HostSide<'_>, event: &mut ConfigReloadingEvent<'_>) {
+        self.apply_config(event.config);
+    }
+
+    fn client_take_item_entity(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut ClientTakeItemEntityEvent,
+    ) {
+        let Some(entity_type) = event.collected.kind(host) else {
+            let (maybe_pickup, icon_stack, source) = item_pickup_from_entity(host, event);
+            if let Some(pickup) = maybe_pickup {
+                self.record_pickup(pickup, icon_stack, source);
+            }
+            return;
+        };
+
+        let type_id = entity_type.id(host);
+        let type_path = type_id
+            .split_once(':')
+            .map_or(type_id.as_str(), |(_, path)| path);
+
+        let (maybe_pickup, icon_stack, source) = match type_path {
+            "item" => item_pickup_from_entity(host, event),
+            "experience_orb" => {
+                let amount = event.amount.max(1).unsigned_abs();
+                (
+                    Some(PickupEvent::new(PickupKind::Xp, amount)),
+                    None,
+                    "xp_orb",
+                )
+            }
+            "arrow" | "spectral_arrow" | "trident" => {
+                let count = event.amount.max(1).unsigned_abs();
+                (
+                    Some(PickupEvent::new(PickupKind::arrow(&type_id, None), count)),
+                    None,
+                    "arrow",
+                )
+            }
+            _ => return,
+        };
+
+        if let Some(pickup) = maybe_pickup {
+            self.record_pickup(pickup, icon_stack, source);
+        }
+    }
+
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+        let needs_sync = self
+            .state
+            .lock()
+            .is_ok_and(|state| !state.synced_host_settings);
+        if needs_sync {
+            self.sync_settings_from_host(host);
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.tracker.tick();
+            state.prune_icon_stacks();
+        }
+    }
+
+    fn client_level_unload(
+        &self,
+        _host: &mut dyn ClientHost,
+        _event: &mut ClientLevelUnloadEvent<'_>,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            state.tracker.clear();
+            state.icon_stacks.clear();
+        }
+    }
+
+    fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        let (config, entries, icon_stacks, should_log_render, should_log_draw): (
+            Config,
+            Vec<NotificationEntry>,
+            HashMap<u64, ItemStack>,
+            bool,
+            bool,
+        ) = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let log_render = !state.logged_first_render;
+            if log_render {
+                state.logged_first_render = true;
+            }
+            let ordered: Vec<NotificationEntry> = state
+                .tracker
+                .visible_entries(state.config.anchor)
+                .into_iter()
+                .cloned()
+                .collect();
+            let log_draw = !ordered.is_empty() && !state.logged_first_draw;
+            if log_draw {
+                state.logged_first_draw = true;
+            }
+            let stacks = if ordered.is_empty() {
+                HashMap::new()
+            } else {
+                state.icon_stacks.clone()
+            };
+            (state.config.clone(), ordered, stacks, log_render, log_draw)
+        };
+
+        let [gui_w, gui_h] = event.draw.size();
+        if should_log_render {
+            eprintln!(
+                "[{MOD_ID}] render_gui_post active: gui={gui_w:.0}x{gui_h:.0} anchor={}",
+                config.anchor.as_str()
+            );
+        }
+
+        if entries.is_empty() {
+            return;
+        }
+
+        // `native_corner_shown(corner)` returns `true` when F3 leaves that corner FREE,
+        // and `false` when F3 is actively occupying it.
+        if config.hide_under_debug && !host.native_corner_shown(to_api_corner(config.anchor)) {
+            return;
+        }
+
+        if should_log_draw {
+            eprintln!(
+                "[{MOD_ID}] drawing {} notification(s) at gui={gui_w:.0}x{gui_h:.0} anchor={}",
+                entries.len(),
+                config.anchor.as_str()
+            );
+        }
+
+        draw_notifications(host, event.draw, &config, &entries, &icon_stacks);
+    }
+}
+
+enum ResolvedIcon<'a> {
+    None,
+    XpOrb,
+    Stack(&'a ItemStack),
+    Item(ItemKey),
+}
+
+fn resolve_icon<'a>(
+    host: &dyn ClientHost,
+    config: &Config,
+    entry: &NotificationEntry,
+    icon_stacks: &'a HashMap<u64, ItemStack>,
+) -> ResolvedIcon<'a> {
+    if !config.draw_icons {
+        return ResolvedIcon::None;
+    }
+    match &entry.kind {
+        PickupKind::Xp => ResolvedIcon::XpOrb,
+        PickupKind::Item { id, .. } | PickupKind::Arrow { id, .. } => {
+            if let Some(stack) = icon_stacks.get(&entry.seq) {
+                return ResolvedIcon::Stack(stack);
+            }
+            if !id.starts_with("pickup_unknown:")
+                && let Ok(ident) = Identifier::parse(id)
+                && let Some(key) = host.item_key(&ident)
+            {
+                return ResolvedIcon::Item(key);
+            }
+            ResolvedIcon::None
+        }
+    }
+}
+
+fn draw_notifications(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    config: &Config,
+    entries: &[NotificationEntry],
+    icon_stacks: &HashMap<u64, ItemStack>,
+) {
+    let [gui_w, gui_h] = draw.size();
+    if !gui_w.is_finite() || !gui_h.is_finite() || gui_w <= 0.0 || gui_h <= 0.0 {
+        return;
+    }
+
+    let scale = config.scale;
+    let has_bg = config.entry_background != EntryBackground::None;
+    let pad_x = if has_bg { 4.0 * scale } else { 1.0 * scale };
+    let pad_y = if has_bg { 2.0 * scale } else { 1.0 * scale };
+    let accent_w = if config.entry_background == EntryBackground::Pill {
+        2.0 * scale
+    } else {
+        0.0
+    };
+    let icon_size = if config.draw_icons {
+        config.icon_size * scale
+    } else {
+        0.0
+    };
+    let icon_gap = 4.0 * scale;
+    let text_h = 8.0 * scale;
+    let row_h = icon_size.max(text_h) + pad_y * 2.0;
+    let row_gap = config.row_spacing as f32 * scale;
+
+    let max_h = (gui_h * config.max_height_ratio).max(row_h);
+    let max_rows = (((max_h + row_gap) / (row_h + row_gap)).floor() as usize)
+        .max(1)
+        .min(config.max_entries);
+    let visible: &[NotificationEntry] = if entries.len() > max_rows {
+        if config.anchor.is_bottom() {
+            &entries[entries.len() - max_rows..]
+        } else {
+            &entries[..max_rows]
+        }
+    } else {
+        entries
+    };
+
+    let count = visible.len() as f32;
+    let total_h = count * row_h + (count - 1.0).max(0.0) * row_gap;
+    let start_y = if config.anchor.is_bottom() {
+        gui_h - config.offset_y as f32 - total_h
+    } else {
+        config.offset_y as f32
+    };
+    let mut y = start_y.clamp(0.0, (gui_h - total_h).max(0.0)).round();
+
+    for entry in visible {
+        let alpha = entry.alpha(config.fade_away);
+        if alpha <= 0.01 {
+            y += (row_h + row_gap).round();
+            continue;
+        }
+
+        let icon = resolve_icon(host, config, entry, icon_stacks);
+        let has_icon = !matches!(icon, ResolvedIcon::None);
+        let label = entry.formatted_label(config);
+        let text_w = if label.is_empty() {
+            0.0
+        } else {
+            draw.text_width(&label) * scale
+        };
+        let content_w = match (has_icon, !label.is_empty()) {
+            (true, true) => icon_size + icon_gap + text_w,
+            (true, false) => icon_size,
+            (false, true) => text_w,
+            (false, false) => 0.0,
+        };
+        if content_w <= 0.0 {
+            y += (row_h + row_gap).round();
+            continue;
+        }
+
+        let box_w = accent_w + pad_x + content_w + pad_x;
+        let base_x = if config.anchor.is_right() {
+            (gui_w - config.offset_x as f32 - box_w).clamp(0.0, (gui_w - box_w).max(0.0))
+        } else {
+            (config.offset_x as f32).clamp(0.0, (gui_w - box_w).max(0.0))
+        };
+
+        let slide = entry.slide_offset_ratio(config.move_duration_secs, config.move_out_of_screen);
+        let slide_distance = box_w + config.offset_x.max(0) as f32 + 6.0 * scale;
+        let x = if config.anchor.is_right() {
+            base_x + slide * slide_distance
+        } else {
+            base_x - slide * slide_distance
+        };
+
+        let text_rgb = entry.kind.text_color_rgb(config);
+        match config.entry_background {
+            EntryBackground::None => {}
+            EntryBackground::Chat => {
+                draw.fill(
+                    [x, y, box_w, row_h],
+                    argb(0x000000, alpha * config.background_opacity),
+                );
+            }
+            EntryBackground::Pill => {
+                draw.fill(
+                    [x, y, box_w, row_h],
+                    argb(0x080808, alpha * config.background_opacity),
+                );
+                let accent_x = if config.anchor.is_right() {
+                    x + box_w - accent_w
+                } else {
+                    x
+                };
+                draw.fill([accent_x, y, accent_w, row_h], argb(text_rgb, alpha * 0.90));
+            }
+        }
+
+        let (text_x, icon_x) = if config.anchor.is_right() {
+            let icon_x = x + box_w - accent_w - pad_x - icon_size;
+            let text_x = if has_icon {
+                icon_x - icon_gap - text_w
+            } else {
+                x + box_w - accent_w - pad_x - text_w
+            };
+            (text_x, icon_x)
+        } else {
+            let icon_x = x + accent_w + pad_x;
+            let text_x = if has_icon {
+                icon_x + icon_size + icon_gap
+            } else {
+                icon_x
+            };
+            (text_x, icon_x)
+        };
+
+        if has_icon {
+            let icon_y = (y + (row_h - icon_size) * 0.5).round();
+            let draw_icon_x = if slide <= 0.001 {
+                icon_x.round()
+            } else {
+                icon_x
+            };
+            match icon {
+                ResolvedIcon::None => {}
+                ResolvedIcon::XpOrb => {
+                    let orb_pad = 2.0 * scale;
+                    let orb_size = (icon_size - orb_pad * 2.0).max(2.0);
+                    draw.fill_gradient(
+                        [draw_icon_x + orb_pad, icon_y + orb_pad, orb_size, orb_size],
+                        argb(0xE8FF66, alpha),
+                        argb(config.xp_color_rgb, alpha),
+                    );
+                }
+                ResolvedIcon::Stack(stack) => {
+                    if !draw.item_stack(stack, [draw_icon_x, icon_y], icon_size)
+                        && let Some(id) = entry.kind.item_id()
+                        && let Ok(ident) = Identifier::parse(id)
+                        && let Some(item_key) = host.item_key(&ident)
+                    {
+                        let _ = draw.item(item_key, [draw_icon_x, icon_y], icon_size);
+                    }
+                }
+                ResolvedIcon::Item(item_key) => {
+                    let _ = draw.item(item_key, [draw_icon_x, icon_y], icon_size);
+                }
+            }
+        }
+
+        if !label.is_empty() {
+            let text_y = (y + (row_h - text_h) * 0.5).round();
+            let draw_text_x = if slide <= 0.001 {
+                text_x.round()
+            } else {
+                text_x
+            };
+            let color = argb(text_rgb, alpha);
+            if (scale - 1.0).abs() < 1e-3 {
+                draw.text(&label, [draw_text_x, text_y], color, config.text_shadow);
+            } else {
+                draw.text_scaled(
+                    &label,
+                    [draw_text_x, text_y],
+                    color,
+                    config.text_shadow,
+                    scale,
+                );
+            }
+        }
+
+        y += (row_h + row_gap).round();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_legacy_codes_and_builds_item_slugs() {
+        assert_eq!(strip_formatting_codes("§bEnder Pearl§r"), "Ender Pearl");
+        assert_eq!(slug_from_display_name("Ender Pearl"), "ender_pearl");
+        assert_eq!(
+            slug_from_display_name("§6Enchanted Golden Apple"),
+            "enchanted_golden_apple"
+        );
+        assert_eq!(
+            slug_from_display_name("Iron-Horse Armor"),
+            "iron_horse_armor"
+        );
+    }
+}
+==> src/tracker.rs <==
+//! Pure, game-independent pickup tracking, rarity colors, merging, animations, and eviction.
+
+use crate::config::{Anchor, Config, DisplayAmount, normalize_item_id};
+
+/// Minecraft client tick rate.
+pub const TICKS_PER_SECOND: f32 = 20.0;
+/// Duration of a single client tick in seconds.
+pub const TICK_SECS: f32 = 1.0 / TICKS_PER_SECOND;
+/// Quick opacity fade-in duration for newly appearing entries (seconds).
+pub const FADE_IN_SECS: f32 = 0.12;
+
+/// Vanilla-style item rarity colors (RGB without alpha).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemRarity {
+    Common,
+    Uncommon,
+    Rare,
+    Epic,
+}
+
+impl ItemRarity {
+    /// Parse a rarity name (falls back to `Common`).
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "uncommon" => Self::Uncommon,
+            "rare" => Self::Rare,
+            "epic" => Self::Epic,
+            _ => Self::Common,
+        }
+    }
+
+    /// RGB hex tint matching vanilla Minecraft tooltip rarity colors.
+    pub fn color_rgb(self) -> u32 {
+        match self {
+            Self::Common => 0xFFFFFF,
+            Self::Uncommon => 0xFFFF55,
+            Self::Rare => 0x55FFFF,
+            Self::Epic => 0xFF55FF,
+        }
+    }
+}
+
+/// Built-in Minecraft 26.3 rarity lookup (fallback when live `ItemStack` rarity is unavailable).
+pub fn rarity_for_item_id(raw_id: &str) -> ItemRarity {
+    let norm = normalize_item_id(raw_id);
+    let path = norm.split_once(':').map_or(norm.as_str(), |(_, p)| p);
+    match path {
+        // Epic
+        "dragon_egg"
+        | "enchanted_golden_apple"
+        | "elytra"
+        | "heavy_core"
+        | "mace"
+        | "dragon_head"
+        | "silence_armor_trim_smithing_template"
+        | "thing_banner_pattern"
+        | "mojang_banner_pattern"
+        | "debug_stick"
+        | "command_block"
+        | "chain_command_block"
+        | "repeating_command_block"
+        | "barrier"
+        | "structure_block"
+        | "jigsaw"
+        | "light" => ItemRarity::Epic,
+
+        // Rare
+        "beacon"
+        | "conduit"
+        | "end_crystal"
+        | "golden_apple"
+        | "heart_of_the_sea"
+        | "trident"
+        | "music_disc_creator"
+        | "music_disc_otherside"
+        | "music_disc_pigstep"
+        | "flow_banner_pattern"
+        | "guster_banner_pattern"
+        | "ward_armor_trim_smithing_template"
+        | "spire_armor_trim_smithing_template"
+        | "eye_armor_trim_smithing_template"
+        | "vex_armor_trim_smithing_template" => ItemRarity::Rare,
+
+        // Uncommon
+        "enchanted_book"
+        | "experience_bottle"
+        | "nether_star"
+        | "totem_of_undying"
+        | "netherite_upgrade_smithing_template"
+        | "sniffer_egg"
+        | "recovery_compass"
+        | "echo_shard"
+        | "goat_horn"
+        | "disc_fragment_5"
+        | "ominous_bottle"
+        | "creeper_head"
+        | "skeleton_skull"
+        | "wither_skeleton_skull"
+        | "zombie_head"
+        | "piglin_head"
+        | "player_head"
+        | "skull_banner_pattern"
+        | "creeper_banner_pattern"
+        | "piglin_banner_pattern"
+        | "globe_banner_pattern"
+        | "chainmail_helmet"
+        | "chainmail_chestplate"
+        | "chainmail_leggings"
+        | "chainmail_boots" => ItemRarity::Uncommon,
+
+        _ if path.starts_with("music_disc_") => ItemRarity::Uncommon,
+        _ if path.ends_with("_armor_trim_smithing_template") => ItemRarity::Uncommon,
+        _ => ItemRarity::Common,
+    }
+}
+
+/// Kind of picked-up entity tracked in the notification list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickupKind {
+    Item {
+        id: String,
+        display_name: String,
+        rarity: ItemRarity,
+    },
+    Xp,
+    Arrow {
+        id: String,
+        display_name: String,
+    },
+}
+
+impl PickupKind {
+    /// Convenience constructor for an item pickup with an optional custom name.
+    pub fn item(id: &str, display_name: Option<&str>, rarity: ItemRarity) -> Self {
+        let norm_id = normalize_item_id(id);
+        let name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| prettify_item_id(&norm_id));
+        Self::Item {
+            id: norm_id,
+            display_name: name,
+            rarity,
+        }
+    }
+
+    /// Convenience constructor for a recovered arrow or trident pickup.
+    pub fn arrow(id: &str, display_name: Option<&str>) -> Self {
+        let norm_id = normalize_item_id(id);
+        let name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| prettify_item_id(&norm_id));
+        Self::Arrow {
+            id: norm_id,
+            display_name: name,
+        }
+    }
+
+    /// Stable key used when merging repeated pickups.
+    pub fn merge_key(&self) -> String {
+        match self {
+            Self::Item { id, .. } => format!("item:{id}"),
+            Self::Xp => "xp".to_string(),
+            Self::Arrow { id, .. } => format!("arrow:{id}"),
+        }
+    }
+
+    /// Namespaced item ID for filtering and icon drawing, if applicable.
+    pub fn item_id(&self) -> Option<&str> {
+        match self {
+            Self::Item { id, .. } | Self::Arrow { id, .. } => Some(id.as_str()),
+            Self::Xp => None,
+        }
+    }
+
+    /// Human-readable label for the picked-up thing.
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Item { display_name, .. } | Self::Arrow { display_name, .. } => {
+                display_name.as_str()
+            }
+            Self::Xp => "Experience",
+        }
+    }
+
+    /// Base RGB color tint honoring `default_color_rgb`, `ignore_rarity`, and `xp_color_rgb`.
+    pub fn text_color_rgb(&self, config: &Config) -> u32 {
+        match self {
+            Self::Xp => config.xp_color_rgb & 0x00FF_FFFF,
+            Self::Arrow { .. } => config.default_color_rgb & 0x00FF_FFFF,
+            Self::Item { rarity, .. } => {
+                if config.ignore_rarity || *rarity == ItemRarity::Common {
+                    config.default_color_rgb & 0x00FF_FFFF
+                } else {
+                    rarity.color_rgb()
+                }
+            }
+        }
+    }
+}
+
+/// Incoming pickup event pushed by client hooks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickupEvent {
+    pub kind: PickupKind,
+    pub count: u32,
+}
+
+impl PickupEvent {
+    pub fn new(kind: PickupKind, count: u32) -> Self {
+        Self { kind, count }
+    }
+}
+
+/// A single active notification row on the HUD.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationEntry {
+    /// Monotonic sequence ID updated on insert and merge.
+    pub seq: u64,
+    pub kind: PickupKind,
+    pub count: u32,
+    /// Seconds elapsed since this entry appeared (or was last refreshed).
+    pub age_secs: f32,
+    pub display_time_secs: f32,
+    pub fade_duration_secs: f32,
+}
+
+impl NotificationEntry {
+    /// Total lifetime in seconds (hold + exit duration).
+    pub fn total_lifetime_secs(&self) -> f32 {
+        self.display_time_secs.max(0.0) + self.fade_duration_secs.max(0.0)
+    }
+
+    /// Whether this entry has finished exiting.
+    pub fn is_expired(&self) -> bool {
+        self.age_secs >= self.total_lifetime_secs()
+    }
+
+    /// Opacity multiplier in `0.0..=1.0` covering fade-in, hold, and fade-out.
+    pub fn alpha(&self, fade_away: bool) -> f32 {
+        let total = self.total_lifetime_secs();
+        if total <= 0.0 || self.age_secs >= total {
+            return 0.0;
+        }
+        let age = self.age_secs.max(0.0);
+        let hold = self.display_time_secs.max(0.0);
+        let fade_in = FADE_IN_SECS.min(hold * 0.5);
+        if fade_in > 0.0 && age < fade_in {
+            return (age / fade_in).clamp(0.0, 1.0);
+        }
+        if age <= hold || !fade_away {
+            return 1.0;
+        }
+        let fade_out = self.fade_duration_secs.max(0.0);
+        if fade_out <= 0.0 {
+            return 0.0;
+        }
+        (1.0 - (age - hold) / fade_out).clamp(0.0, 1.0)
+    }
+
+    /// Horizontal off-screen slide factor: `0.0` at rest, `1.0` fully off the anchored edge.
+    pub fn slide_offset_ratio(&self, move_duration_secs: f32, move_out_of_screen: bool) -> f32 {
+        let age = self.age_secs.max(0.0);
+        let hold = self.display_time_secs.max(0.0);
+        let move_in = move_duration_secs.max(0.0).min(hold * 0.5);
+        if move_in > 0.0 && age < move_in {
+            let t = (age / move_in).clamp(0.0, 1.0);
+            // Smooth ease-out cubic: slides in quickly and settles gently.
+            return (1.0 - t).powi(3);
+        }
+        if move_out_of_screen && age > hold {
+            let exit_dur = self.fade_duration_secs.max(0.0);
+            if exit_dur > 0.0 {
+                let t = ((age - hold) / exit_dur).clamp(0.0, 1.0);
+                // Smooth ease-in quadratic: accelerates off the edge.
+                return t * t;
+            }
+        }
+        0.0
+    }
+
+    /// Formatted row label honoring Pick Up Notifier's display options.
+    pub fn formatted_label(&self, config: &Config) -> String {
+        match &self.kind {
+            PickupKind::Xp => {
+                if config.display_amount == DisplayAmount::Off {
+                    return if config.display_item_name {
+                        "Experience".to_string()
+                    } else {
+                        String::new()
+                    };
+                }
+                if !config.display_item_name {
+                    return format!("+{}", self.count);
+                }
+                if config.add_experience_values {
+                    format!("+{} XP", self.count)
+                } else if config.amount_prefix {
+                    format!("{}x Experience", self.count)
+                } else {
+                    format!("Experience x{}", self.count)
+                }
+            }
+            PickupKind::Item { display_name, .. } | PickupKind::Arrow { display_name, .. } => {
+                let show_count = config.display_amount == DisplayAmount::Text
+                    && (self.count > 1 || config.display_single_count);
+                match (config.display_item_name, show_count) {
+                    (true, true) if config.amount_prefix => {
+                        format!("{}x {display_name}", self.count)
+                    }
+                    (true, true) => format!("{display_name} x{}", self.count),
+                    (true, false) => display_name.clone(),
+                    (false, true) => format!("{}x", self.count),
+                    (false, false) => String::new(),
+                }
+            }
+        }
+    }
+}
+
+/// Manages active pickup notifications, merging, expiration, and eviction.
+#[derive(Clone, Debug, Default)]
+pub struct PickupTracker {
+    entries: Vec<NotificationEntry>,
+    next_seq: u64,
+}
+
+impl PickupTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Record a pickup event according to `config`. Returns `true` if displayed/merged.
+    pub fn record(&mut self, event: PickupEvent, config: &Config) -> bool {
+        if event.count == 0 {
+            return false;
+        }
+        match &event.kind {
+            PickupKind::Item { id, .. } => {
+                if !config.show_items || !config.is_item_allowed(id) {
+                    return false;
+                }
+            }
+            PickupKind::Xp => {
+                if !config.show_xp {
+                    return false;
+                }
+            }
+            PickupKind::Arrow { id, .. } => {
+                if !config.show_arrows || !config.is_item_allowed(id) {
+                    return false;
+                }
+            }
+        }
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let cfg = config.normalized();
+
+        if cfg.combine_entries {
+            let key = event.kind.merge_key();
+            if let Some(existing) = self
+                .entries
+                .iter_mut()
+                .find(|entry| !entry.is_expired() && entry.kind.merge_key() == key)
+            {
+                existing.count = existing.count.saturating_add(event.count);
+                existing.seq = seq;
+                existing.display_time_secs = cfg.display_time_secs;
+                existing.fade_duration_secs = cfg.fade_duration_secs;
+                // Keep already-visible entries settled instead of re-sliding from off-screen.
+                let settled_age = FADE_IN_SECS
+                    .max(cfg.move_duration_secs)
+                    .min(cfg.display_time_secs * 0.5);
+                if existing.age_secs > settled_age {
+                    existing.age_secs = settled_age;
+                }
+                return true;
+            }
+        }
+
+        self.entries.push(NotificationEntry {
+            seq,
+            kind: event.kind,
+            count: event.count,
+            age_secs: 0.0,
+            display_time_secs: cfg.display_time_secs,
+            fade_duration_secs: cfg.fade_duration_secs,
+        });
+
+        self.evict_overflow(cfg.max_entries);
+        true
+    }
+
+    /// Advance all entry timers by `dt_secs` and drop expired entries.
+    pub fn advance(&mut self, dt_secs: f32) {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        for entry in &mut self.entries {
+            entry.age_secs += dt_secs;
+        }
+        self.entries.retain(|entry| !entry.is_expired());
+    }
+
+    /// Advance all entry timers by one standard 20 Hz client tick.
+    pub fn tick(&mut self) {
+        self.advance(TICK_SECS);
+    }
+
+    /// Return active entries ordered consistently for the chosen screen anchor.
+    ///
+    /// - Top anchors: newest first (flush with top edge).
+    /// - Bottom anchors: oldest first (newest flush with bottom edge).
+    pub fn visible_entries(&self, anchor: Anchor) -> Vec<&NotificationEntry> {
+        let mut refs: Vec<&NotificationEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_expired())
+            .collect();
+        if anchor.is_bottom() {
+            refs.sort_by_key(|entry| entry.seq);
+        } else {
+            refs.sort_by_key(|entry| std::cmp::Reverse(entry.seq));
+        }
+        refs
+    }
+
+    fn evict_overflow(&mut self, max_entries: usize) {
+        let limit = max_entries.max(1);
+        while self.entries.len() > limit {
+            let Some((oldest_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.seq)
+            else {
+                break;
+            };
+            self.entries.remove(oldest_idx);
+        }
+    }
+}
+
+/// Turn a namespaced item ID like `"minecraft:iron_ingot"` into `"Iron Ingot"`.
+pub fn prettify_item_id(id: &str) -> String {
+    let path = id.split_once(':').map_or(id, |(_, path)| path);
+    let mut words = Vec::new();
+    for part in path.split('_').filter(|part| !part.is_empty()) {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            let mut word = String::new();
+            word.extend(first.to_uppercase());
+            word.push_str(&chars.as_str().to_ascii_lowercase());
+            words.push(word);
+        }
+    }
+    if words.is_empty() {
+        id.to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Pack an RGB hex color and `0.0..=1.0` alpha multiplier into `0xAARRGGBB`.
+pub fn argb(rgb: u32, alpha: f32) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (a << 24) | (rgb & 0x00FF_FFFF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_repeated_items_and_keeps_settled() {
+        let cfg = Config::default();
+        let mut tracker = PickupTracker::new();
+
+        assert!(tracker.record(
+            PickupEvent::new(PickupKind::item("diamond", None, ItemRarity::Common), 2),
+            &cfg
+        ));
+        tracker.advance(2.5);
+        assert!(tracker.record(
+            PickupEvent::new(PickupKind::item("minecraft:diamond", None, ItemRarity::Common), 5),
+            &cfg
+        ));
+
+        assert_eq!(tracker.len(), 1);
+        let entry = &tracker.visible_entries(Anchor::TopLeft)[0];
+        assert_eq!(entry.count, 7);
+        assert_eq!(entry.formatted_label(&cfg), "7x Diamond");
+        assert!((entry.alpha(cfg.fade_away) - 1.0).abs() < 1e-5);
+        assert!(
+            entry
+                .slide_offset_ratio(cfg.move_duration_secs, cfg.move_out_of_screen)
+                .abs()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    fn formatting_respects_prefix_single_count_and_xp_options() {
+        let mut cfg = Config::default();
+        let single_item = NotificationEntry {
+            seq: 0,
+            kind: PickupKind::item("chest", None, ItemRarity::Common),
+            count: 1,
+            age_secs: 1.0,
+            display_time_secs: 4.0,
+            fade_duration_secs: 0.5,
+        };
+        assert_eq!(single_item.formatted_label(&cfg), "1x Chest");
+        cfg.display_single_count = false;
+        assert_eq!(single_item.formatted_label(&cfg), "Chest");
+
+        let stack_item = NotificationEntry {
+            count: 62,
+            ..single_item.clone()
+        };
+        assert_eq!(stack_item.formatted_label(&cfg), "62x Chest");
+        cfg.amount_prefix = false;
+        assert_eq!(stack_item.formatted_label(&cfg), "Chest x62");
+        cfg.display_amount = DisplayAmount::Off;
+        assert_eq!(stack_item.formatted_label(&cfg), "Chest");
+
+        cfg.display_amount = DisplayAmount::Text;
+        let xp = NotificationEntry {
+            seq: 1,
+            kind: PickupKind::Xp,
+            count: 12,
+            age_secs: 1.0,
+            display_time_secs: 4.0,
+            fade_duration_secs: 0.5,
+        };
+        assert_eq!(xp.formatted_label(&cfg), "+12 XP");
+        cfg.add_experience_values = false;
+        cfg.amount_prefix = true;
+        assert_eq!(xp.formatted_label(&cfg), "12x Experience");
+    }
+
+    #[test]
+    fn slide_and_fade_animations_behave_smoothly() {
+        let cfg = Config {
+            display_time_secs: 2.0,
+            fade_duration_secs: 1.0,
+            move_duration_secs: 0.2,
+            move_out_of_screen: true,
+            fade_away: true,
+            ..Config::default()
+        };
+        let mut tracker = PickupTracker::new();
+        tracker.record(PickupEvent::new(PickupKind::Xp, 10), &cfg);
+
+        // At age 0: fully slid out, fading in from 0.
+        let e0 = tracker.visible_entries(Anchor::BottomRight)[0];
+        assert!((e0.slide_offset_ratio(0.2, true) - 1.0).abs() < 1e-5);
+        assert!(e0.alpha(true) < 1e-5);
+
+        // Hold phase: settled at rest, full alpha.
+        tracker.advance(1.0);
+        let e1 = tracker.visible_entries(Anchor::BottomRight)[0];
+        assert!(e1.slide_offset_ratio(0.2, true).abs() < 1e-5);
+        assert!((e1.alpha(true) - 1.0).abs() < 1e-5);
+
+        // Mid exit: sliding back out & fading away.
+        tracker.advance(1.5);
+        let e2 = tracker.visible_entries(Anchor::BottomRight)[0];
+        assert!((e2.slide_offset_ratio(0.2, true) - 0.25).abs() < 1e-4);
+        assert!((e2.alpha(true) - 0.5).abs() < 1e-4);
+        assert!((e2.alpha(false) - 1.0).abs() < 1e-5);
+
+        // Expired after 3.0s.
+        tracker.advance(0.6);
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn rarity_lookup_and_ignore_rarity_work() {
+        assert_eq!(rarity_for_item_id("golden_apple"), ItemRarity::Rare);
+        assert_eq!(rarity_for_item_id("minecraft:enchanted_book"), ItemRarity::Uncommon);
+        assert_eq!(
+            rarity_for_item_id("minecraft:enchanted_golden_apple"),
+            ItemRarity::Epic
+        );
+        assert_eq!(rarity_for_item_id("minecraft:cobblestone"), ItemRarity::Common);
+
+        let mut cfg = Config {
+            default_color_rgb: 0xFF5555,
+            ignore_rarity: false,
+            ..Config::default()
+        };
+        let rare = PickupKind::item("golden_apple", None, rarity_for_item_id("golden_apple"));
+        assert_eq!(rare.text_color_rgb(&cfg), 0x55FFFF);
+        cfg.ignore_rarity = true;
+        assert_eq!(rare.text_color_rgb(&cfg), 0xFF5555);
+    }
+
+    #[test]
+    fn filters_whitelist_blacklist_xp_and_arrows() {
+        let cfg = Config {
+            show_xp: false,
+            show_arrows: false,
+            ignore_items: vec!["cobblestone".to_string()],
+            allow_items: vec!["diamond".to_string(), "cobblestone".to_string()],
+            ..Config::default()
+        };
+        let mut tracker = PickupTracker::new();
+        assert!(!tracker.record(PickupEvent::new(PickupKind::Xp, 5), &cfg));
+        assert!(!tracker.record(PickupEvent::new(PickupKind::arrow("arrow", None), 1), &cfg));
+        assert!(!tracker.record(
+            PickupEvent::new(PickupKind::item("cobblestone", None, ItemRarity::Common), 3),
+            &cfg
+        ));
+        assert!(!tracker.record(
+            PickupEvent::new(PickupKind::item("stone", None, ItemRarity::Common), 1),
+            &cfg
+        ));
+        assert!(tracker.record(
+            PickupEvent::new(PickupKind::item("diamond", None, ItemRarity::Common), 2),
+            &cfg
+        ));
+        assert_eq!(tracker.len(), 1);
+    }
+
+    #[test]
+    fn evicts_oldest_and_orders_by_anchor() {
+        let cfg = Config {
+            max_entries: 2,
+            ..Config::default()
+        };
+        let mut tracker = PickupTracker::new();
+        tracker.record(
+            PickupEvent::new(PickupKind::item("dirt", None, ItemRarity::Common), 1),
+            &cfg,
+        );
+        tracker.record(
+            PickupEvent::new(PickupKind::item("stone", None, ItemRarity::Common), 1),
+            &cfg,
+        );
+        tracker.record(
+            PickupEvent::new(PickupKind::item("diamond", None, ItemRarity::Common), 1),
+            &cfg,
+        );
+
+        assert_eq!(tracker.len(), 2);
+        let top = tracker.visible_entries(Anchor::TopLeft);
+        assert_eq!(top[0].kind.display_name(), "Diamond");
+        assert_eq!(top[1].kind.display_name(), "Stone");
+
+        let bottom = tracker.visible_entries(Anchor::BottomRight);
+        assert_eq!(bottom[0].kind.display_name(), "Stone");
+        assert_eq!(bottom[1].kind.display_name(), "Diamond");
+    }
+
+    #[test]
+    fn tick_advances_one_twentieth_second() {
+        let cfg = Config {
+            display_time_secs: 1.0,
+            fade_duration_secs: 0.0,
+            ..Config::default()
+        };
+        let mut tracker = PickupTracker::new();
+        tracker.record(PickupEvent::new(PickupKind::Xp, 1), &cfg);
+        for _ in 0..19 {
+            tracker.tick();
+        }
+        assert_eq!(tracker.len(), 1);
+        tracker.tick();
+        assert!(tracker.is_empty());
+    }
+}
