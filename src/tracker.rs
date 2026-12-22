@@ -1,13 +1,13 @@
-//! Pure, game-independent pickup tracking, merging, timer, and eviction logic.
+//! Pure, game-independent pickup tracking, rarity colors, merging, animations, and eviction.
 
-use crate::config::{Anchor, Config, normalize_item_id};
+use crate::config::{Anchor, Config, DisplayAmount, normalize_item_id};
 
 /// Minecraft client tick rate.
 pub const TICKS_PER_SECOND: f32 = 20.0;
 /// Duration of a single client tick in seconds.
 pub const TICK_SECS: f32 = 1.0 / TICKS_PER_SECOND;
-/// Fade-in duration for newly appearing entries (seconds).
-pub const FADE_IN_SECS: f32 = 0.15;
+/// Quick opacity fade-in duration for newly appearing entries (seconds).
+pub const FADE_IN_SECS: f32 = 0.12;
 
 /// Vanilla-style item rarity colors (RGB without alpha).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub enum ItemRarity {
 }
 
 impl ItemRarity {
-    /// Parse a rarity name returned by the game (falls back to `Common`).
+    /// Parse a rarity name (falls back to `Common`).
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "uncommon" => Self::Uncommon,
@@ -37,6 +37,80 @@ impl ItemRarity {
             Self::Rare => 0x55FFFF,
             Self::Epic => 0xFF55FF,
         }
+    }
+}
+
+/// Built-in Minecraft 26.3 rarity lookup (fallback when live `ItemStack` rarity is unavailable).
+pub fn rarity_for_item_id(raw_id: &str) -> ItemRarity {
+    let norm = normalize_item_id(raw_id);
+    let path = norm.split_once(':').map_or(norm.as_str(), |(_, p)| p);
+    match path {
+        // Epic
+        "dragon_egg"
+        | "enchanted_golden_apple"
+        | "elytra"
+        | "heavy_core"
+        | "mace"
+        | "dragon_head"
+        | "silence_armor_trim_smithing_template"
+        | "thing_banner_pattern"
+        | "mojang_banner_pattern"
+        | "debug_stick"
+        | "command_block"
+        | "chain_command_block"
+        | "repeating_command_block"
+        | "barrier"
+        | "structure_block"
+        | "jigsaw"
+        | "light" => ItemRarity::Epic,
+
+        // Rare
+        "beacon"
+        | "conduit"
+        | "end_crystal"
+        | "golden_apple"
+        | "heart_of_the_sea"
+        | "trident"
+        | "music_disc_creator"
+        | "music_disc_otherside"
+        | "music_disc_pigstep"
+        | "flow_banner_pattern"
+        | "guster_banner_pattern"
+        | "ward_armor_trim_smithing_template"
+        | "spire_armor_trim_smithing_template"
+        | "eye_armor_trim_smithing_template"
+        | "vex_armor_trim_smithing_template" => ItemRarity::Rare,
+
+        // Uncommon
+        "enchanted_book"
+        | "experience_bottle"
+        | "nether_star"
+        | "totem_of_undying"
+        | "netherite_upgrade_smithing_template"
+        | "sniffer_egg"
+        | "recovery_compass"
+        | "echo_shard"
+        | "goat_horn"
+        | "disc_fragment_5"
+        | "ominous_bottle"
+        | "creeper_head"
+        | "skeleton_skull"
+        | "wither_skeleton_skull"
+        | "zombie_head"
+        | "piglin_head"
+        | "player_head"
+        | "skull_banner_pattern"
+        | "creeper_banner_pattern"
+        | "piglin_banner_pattern"
+        | "globe_banner_pattern"
+        | "chainmail_helmet"
+        | "chainmail_chestplate"
+        | "chainmail_leggings"
+        | "chainmail_boots" => ItemRarity::Uncommon,
+
+        _ if path.starts_with("music_disc_") => ItemRarity::Uncommon,
+        _ if path.ends_with("_armor_trim_smithing_template") => ItemRarity::Uncommon,
+        _ => ItemRarity::Common,
     }
 }
 
@@ -112,12 +186,18 @@ impl PickupKind {
         }
     }
 
-    /// Base RGB color tint (without alpha).
-    pub fn text_color_rgb(&self) -> u32 {
+    /// Base RGB color tint honoring `default_color_rgb`, `ignore_rarity`, and `xp_color_rgb`.
+    pub fn text_color_rgb(&self, config: &Config) -> u32 {
         match self {
-            Self::Item { rarity, .. } => rarity.color_rgb(),
-            Self::Xp => 0x80FF20,
-            Self::Arrow { .. } => 0xE6E6E6,
+            Self::Xp => config.xp_color_rgb & 0x00FF_FFFF,
+            Self::Arrow { .. } => config.default_color_rgb & 0x00FF_FFFF,
+            Self::Item { rarity, .. } => {
+                if config.ignore_rarity || *rarity == ItemRarity::Common {
+                    config.default_color_rgb & 0x00FF_FFFF
+                } else {
+                    rarity.color_rgb()
+                }
+            }
         }
     }
 }
@@ -144,34 +224,34 @@ pub struct NotificationEntry {
     pub count: u32,
     /// Seconds elapsed since this entry appeared (or was last refreshed).
     pub age_secs: f32,
-    pub display_duration_secs: f32,
+    pub display_time_secs: f32,
     pub fade_duration_secs: f32,
 }
 
 impl NotificationEntry {
-    /// Total lifetime in seconds (hold + fade-out).
+    /// Total lifetime in seconds (hold + exit duration).
     pub fn total_lifetime_secs(&self) -> f32 {
-        self.display_duration_secs.max(0.0) + self.fade_duration_secs.max(0.0)
+        self.display_time_secs.max(0.0) + self.fade_duration_secs.max(0.0)
     }
 
-    /// Whether this entry has finished fading out.
+    /// Whether this entry has finished exiting.
     pub fn is_expired(&self) -> bool {
         self.age_secs >= self.total_lifetime_secs()
     }
 
     /// Opacity multiplier in `0.0..=1.0` covering fade-in, hold, and fade-out.
-    pub fn alpha(&self) -> f32 {
+    pub fn alpha(&self, fade_away: bool) -> f32 {
         let total = self.total_lifetime_secs();
         if total <= 0.0 || self.age_secs >= total {
             return 0.0;
         }
         let age = self.age_secs.max(0.0);
-        let fade_in = FADE_IN_SECS.min(self.display_duration_secs.max(0.0) * 0.5);
+        let hold = self.display_time_secs.max(0.0);
+        let fade_in = FADE_IN_SECS.min(hold * 0.5);
         if fade_in > 0.0 && age < fade_in {
             return (age / fade_in).clamp(0.0, 1.0);
         }
-        let hold = self.display_duration_secs.max(0.0);
-        if age <= hold {
+        if age <= hold || !fade_away {
             return 1.0;
         }
         let fade_out = self.fade_duration_secs.max(0.0);
@@ -181,26 +261,62 @@ impl NotificationEntry {
         (1.0 - (age - hold) / fade_out).clamp(0.0, 1.0)
     }
 
-    /// Compact formatted notification text ready for HUD rendering.
-    pub fn formatted_label(&self) -> String {
-        match &self.kind {
-            PickupKind::Xp => format!("+{} XP", self.count),
-            PickupKind::Item { display_name, .. } | PickupKind::Arrow { display_name, .. } => {
-                if self.count > 1 {
-                    format!("{display_name} x{}", self.count)
-                } else {
-                    display_name.clone()
-                }
+    /// Horizontal off-screen slide factor: `0.0` at rest, `1.0` fully off the anchored edge.
+    pub fn slide_offset_ratio(&self, move_duration_secs: f32, move_out_of_screen: bool) -> f32 {
+        let age = self.age_secs.max(0.0);
+        let hold = self.display_time_secs.max(0.0);
+        let move_in = move_duration_secs.max(0.0).min(hold * 0.5);
+        if move_in > 0.0 && age < move_in {
+            let t = (age / move_in).clamp(0.0, 1.0);
+            // Smooth ease-out cubic: slides in quickly and settles gently.
+            return (1.0 - t).powi(3);
+        }
+        if move_out_of_screen && age > hold {
+            let exit_dur = self.fade_duration_secs.max(0.0);
+            if exit_dur > 0.0 {
+                let t = ((age - hold) / exit_dur).clamp(0.0, 1.0);
+                // Smooth ease-in quadratic: accelerates off the edge.
+                return t * t;
             }
         }
+        0.0
     }
 
-    /// Separate count suffix (e.g. `"+16"`) for layouts that render count distinctly.
-    pub fn formatted_count(&self) -> String {
+    /// Formatted row label honoring Pick Up Notifier's display options.
+    pub fn formatted_label(&self, config: &Config) -> String {
         match &self.kind {
-            PickupKind::Xp => format!("+{}", self.count),
-            _ if self.count > 1 => format!("x{}", self.count),
-            _ => String::new(),
+            PickupKind::Xp => {
+                if config.display_amount == DisplayAmount::Off {
+                    return if config.display_item_name {
+                        "Experience".to_string()
+                    } else {
+                        String::new()
+                    };
+                }
+                if !config.display_item_name {
+                    return format!("+{}", self.count);
+                }
+                if config.add_experience_values {
+                    format!("+{} XP", self.count)
+                } else if config.amount_prefix {
+                    format!("{}x Experience", self.count)
+                } else {
+                    format!("Experience x{}", self.count)
+                }
+            }
+            PickupKind::Item { display_name, .. } | PickupKind::Arrow { display_name, .. } => {
+                let show_count = config.display_amount == DisplayAmount::Text
+                    && (self.count > 1 || config.display_single_count);
+                match (config.display_item_name, show_count) {
+                    (true, true) if config.amount_prefix => {
+                        format!("{}x {display_name}", self.count)
+                    }
+                    (true, true) => format!("{display_name} x{}", self.count),
+                    (true, false) => display_name.clone(),
+                    (false, true) => format!("{}x", self.count),
+                    (false, false) => String::new(),
+                }
+            }
         }
     }
 }
@@ -236,7 +352,7 @@ impl PickupTracker {
         }
         match &event.kind {
             PickupKind::Item { id, .. } => {
-                if !config.show_items || config.is_item_ignored(id) {
+                if !config.show_items || !config.is_item_allowed(id) {
                     return false;
                 }
             }
@@ -246,7 +362,7 @@ impl PickupTracker {
                 }
             }
             PickupKind::Arrow { id, .. } => {
-                if !config.show_arrows || config.is_item_ignored(id) {
+                if !config.show_arrows || !config.is_item_allowed(id) {
                     return false;
                 }
             }
@@ -256,7 +372,7 @@ impl PickupTracker {
         self.next_seq = self.next_seq.wrapping_add(1);
         let cfg = config.normalized();
 
-        if cfg.merge_pickups {
+        if cfg.combine_entries {
             let key = event.kind.merge_key();
             if let Some(existing) = self
                 .entries
@@ -265,12 +381,14 @@ impl PickupTracker {
             {
                 existing.count = existing.count.saturating_add(event.count);
                 existing.seq = seq;
-                existing.display_duration_secs = cfg.display_duration_secs;
+                existing.display_time_secs = cfg.display_time_secs;
                 existing.fade_duration_secs = cfg.fade_duration_secs;
-                // Keep already-visible entries crisp instead of re-fading from alpha 0.
-                let fade_in = FADE_IN_SECS.min(cfg.display_duration_secs * 0.5);
-                if existing.age_secs > fade_in {
-                    existing.age_secs = fade_in;
+                // Keep already-visible entries settled instead of re-sliding from off-screen.
+                let settled_age = FADE_IN_SECS
+                    .max(cfg.move_duration_secs)
+                    .min(cfg.display_time_secs * 0.5);
+                if existing.age_secs > settled_age {
+                    existing.age_secs = settled_age;
                 }
                 return true;
             }
@@ -281,7 +399,7 @@ impl PickupTracker {
             kind: event.kind,
             count: event.count,
             age_secs: 0.0,
-            display_duration_secs: cfg.display_duration_secs,
+            display_time_secs: cfg.display_time_secs,
             fade_duration_secs: cfg.fade_duration_secs,
         });
 
@@ -307,8 +425,8 @@ impl PickupTracker {
 
     /// Return active entries ordered consistently for the chosen screen anchor.
     ///
-    /// - Top anchors: newest first (newest appears flush with the top edge).
-    /// - Bottom anchors: oldest first (newest appears flush with the bottom edge).
+    /// - Top anchors: newest first (flush with top edge).
+    /// - Bottom anchors: oldest first (newest flush with bottom edge).
     pub fn visible_entries(&self, anchor: Anchor) -> Vec<&NotificationEntry> {
         let mut refs: Vec<&NotificationEntry> = self
             .entries
@@ -370,7 +488,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_repeated_items_and_refreshes_timer() {
+    fn merges_repeated_items_and_keeps_settled() {
         let cfg = Config::default();
         let mut tracker = PickupTracker::new();
 
@@ -387,31 +505,142 @@ mod tests {
         assert_eq!(tracker.len(), 1);
         let entry = &tracker.visible_entries(Anchor::TopLeft)[0];
         assert_eq!(entry.count, 7);
-        assert_eq!(entry.formatted_label(), "Diamond x7");
-        assert!((entry.alpha() - 1.0).abs() < 1e-5);
-        assert!(entry.age_secs <= FADE_IN_SECS + 1e-5);
+        assert_eq!(entry.formatted_label(&cfg), "7x Diamond");
+        assert!((entry.alpha(cfg.fade_away) - 1.0).abs() < 1e-5);
+        assert!(
+            entry
+                .slide_offset_ratio(cfg.move_duration_secs, cfg.move_out_of_screen)
+                .abs()
+                < 1e-5
+        );
     }
 
     #[test]
-    fn keeps_separate_entries_when_merge_disabled() {
+    fn formatting_respects_prefix_single_count_and_xp_options() {
+        let mut cfg = Config::default();
+        let single_item = NotificationEntry {
+            seq: 0,
+            kind: PickupKind::item("chest", None, ItemRarity::Common),
+            count: 1,
+            age_secs: 1.0,
+            display_time_secs: 4.0,
+            fade_duration_secs: 0.5,
+        };
+        assert_eq!(single_item.formatted_label(&cfg), "1x Chest");
+        cfg.display_single_count = false;
+        assert_eq!(single_item.formatted_label(&cfg), "Chest");
+
+        let stack_item = NotificationEntry {
+            count: 62,
+            ..single_item.clone()
+        };
+        assert_eq!(stack_item.formatted_label(&cfg), "62x Chest");
+        cfg.amount_prefix = false;
+        assert_eq!(stack_item.formatted_label(&cfg), "Chest x62");
+        cfg.display_amount = DisplayAmount::Off;
+        assert_eq!(stack_item.formatted_label(&cfg), "Chest");
+
+        cfg.display_amount = DisplayAmount::Text;
+        let xp = NotificationEntry {
+            seq: 1,
+            kind: PickupKind::Xp,
+            count: 12,
+            age_secs: 1.0,
+            display_time_secs: 4.0,
+            fade_duration_secs: 0.5,
+        };
+        assert_eq!(xp.formatted_label(&cfg), "+12 XP");
+        cfg.add_experience_values = false;
+        cfg.amount_prefix = true;
+        assert_eq!(xp.formatted_label(&cfg), "12x Experience");
+    }
+
+    #[test]
+    fn slide_and_fade_animations_behave_smoothly() {
         let cfg = Config {
-            merge_pickups: false,
+            display_time_secs: 2.0,
+            fade_duration_secs: 1.0,
+            move_duration_secs: 0.2,
+            move_out_of_screen: true,
+            fade_away: true,
             ..Config::default()
         };
         let mut tracker = PickupTracker::new();
-        tracker.record(
-            PickupEvent::new(PickupKind::item("apple", None, ItemRarity::Common), 1),
-            &cfg,
-        );
-        tracker.record(
-            PickupEvent::new(PickupKind::item("apple", None, ItemRarity::Common), 2),
-            &cfg,
-        );
-        assert_eq!(tracker.len(), 2);
+        tracker.record(PickupEvent::new(PickupKind::Xp, 10), &cfg);
+
+        // At age 0: fully slid out, fading in from 0.
+        let e0 = tracker.visible_entries(Anchor::BottomRight)[0];
+        assert!((e0.slide_offset_ratio(0.2, true) - 1.0).abs() < 1e-5);
+        assert!(e0.alpha(true) < 1e-5);
+
+        // Hold phase: settled at rest, full alpha.
+        tracker.advance(1.0);
+        let e1 = tracker.visible_entries(Anchor::BottomRight)[0];
+        assert!(e1.slide_offset_ratio(0.2, true).abs() < 1e-5);
+        assert!((e1.alpha(true) - 1.0).abs() < 1e-5);
+
+        // Mid exit: sliding back out & fading away.
+        tracker.advance(1.5);
+        let e2 = tracker.visible_entries(Anchor::BottomRight)[0];
+        assert!((e2.slide_offset_ratio(0.2, true) - 0.25).abs() < 1e-4);
+        assert!((e2.alpha(true) - 0.5).abs() < 1e-4);
+        assert!((e2.alpha(false) - 1.0).abs() < 1e-5);
+
+        // Expired after 3.0s.
+        tracker.advance(0.6);
+        assert!(tracker.is_empty());
     }
 
     #[test]
-    fn evicts_oldest_when_full() {
+    fn rarity_lookup_and_ignore_rarity_work() {
+        assert_eq!(rarity_for_item_id("golden_apple"), ItemRarity::Rare);
+        assert_eq!(rarity_for_item_id("minecraft:enchanted_book"), ItemRarity::Uncommon);
+        assert_eq!(
+            rarity_for_item_id("minecraft:enchanted_golden_apple"),
+            ItemRarity::Epic
+        );
+        assert_eq!(rarity_for_item_id("minecraft:cobblestone"), ItemRarity::Common);
+
+        let mut cfg = Config {
+            default_color_rgb: 0xFF5555,
+            ignore_rarity: false,
+            ..Config::default()
+        };
+        let rare = PickupKind::item("golden_apple", None, rarity_for_item_id("golden_apple"));
+        assert_eq!(rare.text_color_rgb(&cfg), 0x55FFFF);
+        cfg.ignore_rarity = true;
+        assert_eq!(rare.text_color_rgb(&cfg), 0xFF5555);
+    }
+
+    #[test]
+    fn filters_whitelist_blacklist_xp_and_arrows() {
+        let cfg = Config {
+            show_xp: false,
+            show_arrows: false,
+            ignore_items: vec!["cobblestone".to_string()],
+            allow_items: vec!["diamond".to_string(), "cobblestone".to_string()],
+            ..Config::default()
+        };
+        let mut tracker = PickupTracker::new();
+        assert!(!tracker.record(PickupEvent::new(PickupKind::Xp, 5), &cfg));
+        assert!(!tracker.record(PickupEvent::new(PickupKind::arrow("arrow", None), 1), &cfg));
+        assert!(!tracker.record(
+            PickupEvent::new(PickupKind::item("cobblestone", None, ItemRarity::Common), 3),
+            &cfg
+        ));
+        assert!(!tracker.record(
+            PickupEvent::new(PickupKind::item("stone", None, ItemRarity::Common), 1),
+            &cfg
+        ));
+        assert!(tracker.record(
+            PickupEvent::new(PickupKind::item("diamond", None, ItemRarity::Common), 2),
+            &cfg
+        ));
+        assert_eq!(tracker.len(), 1);
+    }
+
+    #[test]
+    fn evicts_oldest_and_orders_by_anchor() {
         let cfg = Config {
             max_entries: 2,
             ..Config::default()
@@ -426,7 +655,7 @@ mod tests {
             &cfg,
         );
         tracker.record(
-            PickupEvent::new(PickupKind::item("diamond", None, ItemRarity::Rare), 1),
+            PickupEvent::new(PickupKind::item("diamond", None, ItemRarity::Common), 1),
             &cfg,
         );
 
@@ -441,90 +670,9 @@ mod tests {
     }
 
     #[test]
-    fn fade_in_hold_fade_out_and_expiry_work() {
-        let cfg = Config {
-            display_duration_secs: 2.0,
-            fade_duration_secs: 1.0,
-            ..Config::default()
-        };
-        let mut tracker = PickupTracker::new();
-        tracker.record(PickupEvent::new(PickupKind::Xp, 12), &cfg);
-
-        // Immediately after spawn, alpha starts at 0 and ramps up.
-        assert!((tracker.visible_entries(Anchor::TopLeft)[0].alpha() - 0.0).abs() < 1e-5);
-        tracker.advance(0.075);
-        let mid_in = tracker.visible_entries(Anchor::TopLeft)[0].alpha();
-        assert!(mid_in > 0.3 && mid_in < 0.7);
-
-        // Hold phase.
-        tracker.advance(1.0);
-        assert!((tracker.visible_entries(Anchor::TopLeft)[0].alpha() - 1.0).abs() < 1e-5);
-
-        // Mid fade-out (age ~= 2.575s -> ~0.425 alpha).
-        tracker.advance(1.5);
-        let mid_out = tracker.visible_entries(Anchor::TopLeft)[0].alpha();
-        assert!(mid_out > 0.3 && mid_out < 0.6);
-
-        // Past total lifetime (3.0s) -> evicted automatically.
-        tracker.advance(1.0);
-        assert!(tracker.is_empty());
-    }
-
-    #[test]
-    fn filters_ignored_items_xp_and_arrows() {
-        let cfg = Config {
-            show_xp: false,
-            show_arrows: false,
-            ignore_items: vec!["cobblestone".to_string()],
-            ..Config::default()
-        };
-        let mut tracker = PickupTracker::new();
-
-        assert!(!tracker.record(PickupEvent::new(PickupKind::Xp, 5), &cfg));
-        assert!(!tracker.record(PickupEvent::new(PickupKind::arrow("arrow", None), 1), &cfg));
-        assert!(!tracker.record(
-            PickupEvent::new(
-                PickupKind::item("minecraft:cobblestone", None, ItemRarity::Common),
-                3
-            ),
-            &cfg
-        ));
-        assert!(!tracker.record(
-            PickupEvent::new(PickupKind::item("diamond", None, ItemRarity::Common), 0),
-            &cfg
-        ));
-        assert!(tracker.record(
-            PickupEvent::new(PickupKind::item("iron_ingot", None, ItemRarity::Common), 4),
-            &cfg
-        ));
-
-        assert_eq!(tracker.len(), 1);
-        assert_eq!(
-            tracker.visible_entries(Anchor::TopLeft)[0].formatted_label(),
-            "Iron Ingot x4"
-        );
-    }
-
-    #[test]
-    fn formats_labels_ids_and_argb_colors() {
-        assert_eq!(prettify_item_id("minecraft:iron_ingot"), "Iron Ingot");
-        assert_eq!(prettify_item_id("mymod:magic_wand"), "Magic Wand");
-        assert_eq!(argb(0x112233, 1.0), 0xFF11_2233);
-        assert_eq!(argb(0x112233, 0.0), 0x0011_2233);
-        assert_eq!(
-            PickupKind::Xp.text_color_rgb(),
-            0x80FF20
-        );
-        assert_eq!(
-            ItemRarity::parse("rare").color_rgb(),
-            0x55FFFF
-        );
-    }
-
-    #[test]
     fn tick_advances_one_twentieth_second() {
         let cfg = Config {
-            display_duration_secs: 1.0,
+            display_time_secs: 1.0,
             fade_duration_secs: 0.0,
             ..Config::default()
         };

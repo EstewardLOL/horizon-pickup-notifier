@@ -11,13 +11,11 @@ use mod_api::{
     self, ClientHost, ClientLevelUnloadEvent, ClientTakeItemEntityEvent, ClientTickPostEvent,
     ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, Corner, DrawContext,
     HostSide, Hooks, Identifier, ItemRarity as ApiRarity, ItemResource, ItemStack,
-    RegisterConfigsEvent, Registrar, RenderGuiPostEvent, SettingChangedEvent, SettingSpec,
-    SettingValue,
+    RegisterConfigsEvent, Registrar, RegistrationContext, RenderGuiPostEvent, SettingChangedEvent,
+    SettingSpec, SettingValue,
 };
 
-use crate::config::{
-    Anchor, CONFIG_FILE_NAME, Config, DisplayAmount, EntryBackground,
-};
+use crate::config::{Anchor, CONFIG_FILE_NAME, Config, DisplayAmount, EntryBackground};
 use crate::tracker::{
     ItemRarity, NotificationEntry, PickupEvent, PickupKind, PickupTracker, argb,
     rarity_for_item_id,
@@ -329,7 +327,7 @@ fn item_pickup_from_entity(
 
 #[mod_api::horizon_mod]
 impl Hooks for PickUpNotifier {
-    fn register(&self, registrar: &mut dyn Registrar) {
+    fn register(&self, registrar: &mut dyn Registrar, _cx: &RegistrationContext) {
         // [behavior]
         add_setting(
             registrar,

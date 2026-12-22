@@ -11,14 +11,24 @@ pub const CONFIG_FILE_NAME: &str = "pickup_notifier-client.toml";
 pub const MIN_SCALE: f32 = 0.5;
 /// Maximum allowed HUD scale multiplier.
 pub const MAX_SCALE: f32 = 3.0;
+/// Minimum allowed icon size in GUI pixels (before HUD scale).
+pub const MIN_ICON_SIZE: f32 = 8.0;
+/// Maximum allowed icon size in GUI pixels (before HUD scale).
+pub const MAX_ICON_SIZE: f32 = 24.0;
 /// Minimum allowed max visible notification count.
 pub const MIN_MAX_ENTRIES: usize = 1;
 /// Maximum allowed max visible notification count.
-pub const MAX_MAX_ENTRIES: usize = 20;
+pub const MAX_MAX_ENTRIES: usize = 30;
 /// Maximum allowed display duration in seconds.
 pub const MAX_DISPLAY_SECS: f32 = 30.0;
 /// Maximum allowed fade-out duration in seconds.
 pub const MAX_FADE_SECS: f32 = 10.0;
+/// Maximum allowed slide animation duration in seconds.
+pub const MAX_MOVE_SECS: f32 = 2.0;
+/// Minimum fraction of screen height allowed for the notification stack.
+pub const MIN_MAX_HEIGHT_RATIO: f32 = 0.1;
+/// Maximum fraction of screen height allowed for the notification stack.
+pub const MAX_MAX_HEIGHT_RATIO: f32 = 1.0;
 
 /// Screen corner to anchor the notification stack to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,9 +73,90 @@ impl Anchor {
     }
 }
 
-/// User-configurable options for Pick Up Notifier.
+/// Background style behind each notification row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryBackground {
+    /// Clean floating text and icons with no backdrop (default Pick Up Notifier look).
+    None,
+    /// Translucent dark chat-style box behind each row.
+    Chat,
+    /// Translucent dark box with a thin rarity/XP colored edge stripe.
+    Pill,
+}
+
+impl EntryBackground {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Chat => "chat",
+            Self::Pill => "pill",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "chat" | "box" => Some(Self::Chat),
+            "pill" | "accent" => Some(Self::Pill),
+            _ => None,
+        }
+    }
+}
+
+/// How picked-up stack counts are displayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayAmount {
+    /// Hide numeric counts.
+    Off,
+    /// Render counts inline with the label (e.g. `3x Chest`).
+    Text,
+}
+
+impl DisplayAmount {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Some(Self::Off),
+            "text" | "true" => Some(Self::Text),
+            _ => None,
+        }
+    }
+}
+
+/// User-configurable options for Pick Up Notifier (modeled after Fuzs's layout).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    // [behavior]
+    /// Merge repeated pickups of the same item/type into one entry and refresh its timer.
+    pub combine_entries: bool,
+    /// Format XP pickups as `+12 XP` instead of `12x Experience`.
+    pub add_experience_values: bool,
+    /// Reserved for hiding notifications while in Creative mode (requires client game-mode API).
+    pub disable_in_creative: bool,
+    /// Seconds each entry stays fully visible before exiting.
+    pub display_time_secs: f32,
+    /// Seconds each entry takes to exit (fade and/or slide out).
+    pub fade_duration_secs: f32,
+    /// Seconds an entry takes to slide in from the anchored screen edge.
+    pub move_duration_secs: f32,
+    /// Slide entries off-screen toward the anchored edge when exiting.
+    pub move_out_of_screen: bool,
+    /// Smoothly fade entry opacity when exiting.
+    pub fade_away: bool,
+    /// Maximum number of visible entries kept on screen at once (1..=30).
+    pub max_entries: usize,
+    /// Maximum fraction of GUI height the notification stack may occupy (0.1..=1.0).
+    pub max_height_ratio: f32,
+    /// Automatically hide the list when the F3 debug overlay takes the same corner.
+    pub hide_under_debug: bool,
+
+    // [display]
     /// Screen corner where notifications stack.
     pub anchor: Anchor,
     /// Horizontal margin in GUI pixels from the anchored edge.
@@ -74,45 +165,87 @@ pub struct Config {
     pub offset_y: i32,
     /// Scale multiplier applied to the notification list (0.5..=3.0).
     pub scale: f32,
-    /// Seconds each entry remains visible before starting fade-out.
-    pub display_duration_secs: f32,
-    /// Seconds each entry takes to fade out after holding.
-    pub fade_duration_secs: f32,
-    /// Maximum number of visible entries kept on screen at once (1..=20).
-    pub max_entries: usize,
+    /// Extra vertical gap in GUI pixels between rows.
+    pub row_spacing: i32,
+    /// Draw item/arrow/XP icons next to labels.
+    pub draw_icons: bool,
+    /// Icon size in GUI pixels before scaling (8..=24).
+    pub icon_size: f32,
+    /// Show the item/entity name in the notification row.
+    pub display_item_name: bool,
+    /// Whether to display pickup counts (`"text"` or `"off"`).
+    pub display_amount: DisplayAmount,
+    /// Show count even for single-item pickups (e.g. `1x Diamond` vs `Diamond`).
+    pub display_single_count: bool,
+    /// Put count before the name (`3x Chest`) when `true`, or after (`Chest x3`) when `false`.
+    pub amount_prefix: bool,
+
+    // [appearance]
+    /// Background style behind each entry (`"none"`, `"chat"`, or `"pill"`).
+    pub entry_background: EntryBackground,
+    /// Opacity of `"chat"` / `"pill"` backgrounds (0.0..=1.0).
+    pub background_opacity: f32,
+    /// Draw vanilla drop shadow behind entry text.
+    pub text_shadow: bool,
+    /// Default RGB color for Common items and when `ignore_rarity = true`.
+    pub default_color_rgb: u32,
+    /// Ignore item rarity colors and always use `default_color`.
+    pub ignore_rarity: bool,
+    /// RGB text/orb color for XP notifications.
+    pub xp_color_rgb: u32,
+
+    // [filters]
     /// Show picked-up items.
     pub show_items: bool,
     /// Show picked-up experience (XP) orbs.
     pub show_xp: bool,
     /// Show recovered arrows/tridents.
     pub show_arrows: bool,
-    /// Merge repeated pickups of the same item/type into one entry.
-    pub merge_pickups: bool,
-    /// Draw a subtle dark backdrop pill behind each entry.
-    pub show_background: bool,
-    /// Draw item icons when the host drawing context exposes them.
-    pub show_icons: bool,
-    /// Item IDs to suppress (e.g. `"minecraft:cobblestone"` or `"dirt"`).
+    /// Item IDs to suppress (e.g. `["minecraft:cobblestone", "dirt"]`).
     pub ignore_items: Vec<String>,
+    /// Optional whitelist: when non-empty, only listed item IDs are shown.
+    pub allow_items: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            anchor: Anchor::BottomRight,
-            offset_x: 10,
-            offset_y: 28,
-            scale: 1.0,
-            display_duration_secs: 4.0,
+            combine_entries: true,
+            add_experience_values: true,
+            disable_in_creative: false,
+            display_time_secs: 4.0,
             fade_duration_secs: 0.5,
-            max_entries: 6,
+            move_duration_secs: 0.2,
+            move_out_of_screen: true,
+            fade_away: true,
+            max_entries: 10,
+            max_height_ratio: 0.45,
+            hide_under_debug: true,
+
+            anchor: Anchor::BottomRight,
+            offset_x: 8,
+            offset_y: 20,
+            scale: 1.0,
+            row_spacing: 2,
+            draw_icons: true,
+            icon_size: 12.0,
+            display_item_name: true,
+            display_amount: DisplayAmount::Text,
+            display_single_count: true,
+            amount_prefix: true,
+
+            entry_background: EntryBackground::None,
+            background_opacity: 0.45,
+            text_shadow: true,
+            default_color_rgb: 0xFFFFFF,
+            ignore_rarity: false,
+            xp_color_rgb: 0x80FF20,
+
             show_items: true,
             show_xp: true,
             show_arrows: true,
-            merge_pickups: true,
-            show_background: true,
-            show_icons: true,
             ignore_items: Vec::new(),
+            allow_items: Vec::new(),
         }
     }
 }
@@ -130,97 +263,188 @@ impl Config {
         Self::default().to_toml()
     }
 
-    /// Return a copy with numeric values clamped and `ignore_items` normalized.
+    /// Return a copy with numeric values clamped and filter IDs normalized.
     pub fn normalized(&self) -> Self {
-        let mut normalized_ignore = Vec::with_capacity(self.ignore_items.len());
-        for raw in &self.ignore_items {
-            let id = normalize_item_id(raw);
-            if !id.is_empty() && !normalized_ignore.contains(&id) {
-                normalized_ignore.push(id);
+        let def = Self::default();
+        let clamp_f = |v: f32, min: f32, max: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(min, max)
+            } else {
+                fallback
             }
-        }
-
-        let scale = if self.scale.is_finite() {
-            self.scale.clamp(MIN_SCALE, MAX_SCALE)
-        } else {
-            Self::default().scale
-        };
-        let display_duration_secs = if self.display_duration_secs.is_finite() {
-            self.display_duration_secs.clamp(0.0, MAX_DISPLAY_SECS)
-        } else {
-            Self::default().display_duration_secs
-        };
-        let fade_duration_secs = if self.fade_duration_secs.is_finite() {
-            self.fade_duration_secs.clamp(0.0, MAX_FADE_SECS)
-        } else {
-            Self::default().fade_duration_secs
         };
 
         Self {
+            combine_entries: self.combine_entries,
+            add_experience_values: self.add_experience_values,
+            disable_in_creative: self.disable_in_creative,
+            display_time_secs: clamp_f(
+                self.display_time_secs,
+                0.0,
+                MAX_DISPLAY_SECS,
+                def.display_time_secs,
+            ),
+            fade_duration_secs: clamp_f(
+                self.fade_duration_secs,
+                0.0,
+                MAX_FADE_SECS,
+                def.fade_duration_secs,
+            ),
+            move_duration_secs: clamp_f(
+                self.move_duration_secs,
+                0.0,
+                MAX_MOVE_SECS,
+                def.move_duration_secs,
+            ),
+            move_out_of_screen: self.move_out_of_screen,
+            fade_away: self.fade_away,
+            max_entries: self.max_entries.clamp(MIN_MAX_ENTRIES, MAX_MAX_ENTRIES),
+            max_height_ratio: clamp_f(
+                self.max_height_ratio,
+                MIN_MAX_HEIGHT_RATIO,
+                MAX_MAX_HEIGHT_RATIO,
+                def.max_height_ratio,
+            ),
+            hide_under_debug: self.hide_under_debug,
+
             anchor: self.anchor,
             offset_x: self.offset_x.clamp(-1000, 1000),
             offset_y: self.offset_y.clamp(-1000, 1000),
-            scale,
-            display_duration_secs,
-            fade_duration_secs,
-            max_entries: self.max_entries.clamp(MIN_MAX_ENTRIES, MAX_MAX_ENTRIES),
+            scale: clamp_f(self.scale, MIN_SCALE, MAX_SCALE, def.scale),
+            row_spacing: self.row_spacing.clamp(0, 24),
+            draw_icons: self.draw_icons,
+            icon_size: clamp_f(self.icon_size, MIN_ICON_SIZE, MAX_ICON_SIZE, def.icon_size),
+            display_item_name: self.display_item_name,
+            display_amount: self.display_amount,
+            display_single_count: self.display_single_count,
+            amount_prefix: self.amount_prefix,
+
+            entry_background: self.entry_background,
+            background_opacity: clamp_f(self.background_opacity, 0.0, 1.0, def.background_opacity),
+            text_shadow: self.text_shadow,
+            default_color_rgb: self.default_color_rgb & 0x00FF_FFFF,
+            ignore_rarity: self.ignore_rarity,
+            xp_color_rgb: self.xp_color_rgb & 0x00FF_FFFF,
+
             show_items: self.show_items,
             show_xp: self.show_xp,
             show_arrows: self.show_arrows,
-            merge_pickups: self.merge_pickups,
-            show_background: self.show_background,
-            show_icons: self.show_icons,
-            ignore_items: normalized_ignore,
+            ignore_items: normalize_id_list(&self.ignore_items),
+            allow_items: normalize_id_list(&self.allow_items),
         }
     }
 
-    /// Returns `true` if `item_id` matches an entry in `ignore_items`.
-    pub fn is_item_ignored(&self, item_id: &str) -> bool {
+    /// Returns `true` if `item_id` is allowed through `allow_items` and not in `ignore_items`.
+    pub fn is_item_allowed(&self, item_id: &str) -> bool {
         let target = normalize_item_id(item_id);
         if target.is_empty() {
+            return true;
+        }
+        if !self.allow_items.is_empty()
+            && !self
+                .allow_items
+                .iter()
+                .any(|entry| normalize_item_id(entry) == target)
+        {
             return false;
         }
-        self.ignore_items
+        !self
+            .ignore_items
             .iter()
             .any(|entry| normalize_item_id(entry) == target)
     }
 
-    /// Serialize this config into commented TOML.
+    /// Serialize this config into commented TOML matching Pick Up Notifier's sections.
     pub fn to_toml(&self) -> String {
         let cfg = self.normalized();
         let mut out = String::new();
-        out.push_str("# Pick Up Notifier configuration\n");
-        out.push_str("# Screen anchor: \"top_left\", \"top_right\", \"bottom_left\", or \"bottom_right\"\n");
-        out.push_str(&format!("anchor = \"{}\"\n", cfg.anchor.as_str()));
-        out.push_str(&format!("offset_x = {}\n", cfg.offset_x));
-        out.push_str(&format!("offset_y = {}\n", cfg.offset_y));
-        out.push_str(&format!("scale = {:.2}\n", cfg.scale));
+        out.push_str("# Pick Up Notifier configuration (config/pickup_notifier-client.toml)\n\n");
+
+        out.push_str("[behavior]\n");
+        out.push_str(&format!("combine_entries = {}\n", cfg.combine_entries));
         out.push_str(&format!(
-            "display_duration_secs = {:.2}\n",
-            cfg.display_duration_secs
+            "add_experience_values = {}\n",
+            cfg.add_experience_values
         ));
+        out.push_str("# Reserved until Horizon exposes client game-mode reads in WASM\n");
+        out.push_str(&format!(
+            "disable_in_creative = {}\n",
+            cfg.disable_in_creative
+        ));
+        out.push_str(&format!("display_time_secs = {:.2}\n", cfg.display_time_secs));
         out.push_str(&format!(
             "fade_duration_secs = {:.2}\n",
             cfg.fade_duration_secs
         ));
+        out.push_str(&format!(
+            "move_duration_secs = {:.2}\n",
+            cfg.move_duration_secs
+        ));
+        out.push_str(&format!(
+            "move_out_of_screen = {}\n",
+            cfg.move_out_of_screen
+        ));
+        out.push_str(&format!("fade_away = {}\n", cfg.fade_away));
         out.push_str(&format!("max_entries = {}\n", cfg.max_entries));
+        out.push_str(&format!("max_height_ratio = {:.2}\n", cfg.max_height_ratio));
+        out.push_str(&format!("hide_under_debug = {}\n\n", cfg.hide_under_debug));
+
+        out.push_str("[display]\n");
+        out.push_str("# top_left | top_right | bottom_left | bottom_right\n");
+        out.push_str(&format!("anchor = \"{}\"\n", cfg.anchor.as_str()));
+        out.push_str(&format!("offset_x = {}\n", cfg.offset_x));
+        out.push_str(&format!("offset_y = {}\n", cfg.offset_y));
+        out.push_str(&format!("scale = {:.2}\n", cfg.scale));
+        out.push_str(&format!("row_spacing = {}\n", cfg.row_spacing));
+        out.push_str(&format!("draw_icons = {}\n", cfg.draw_icons));
+        out.push_str(&format!("icon_size = {:.1}\n", cfg.icon_size));
+        out.push_str(&format!("display_item_name = {}\n", cfg.display_item_name));
+        out.push_str("# text | off\n");
+        out.push_str(&format!(
+            "display_amount = \"{}\"\n",
+            cfg.display_amount.as_str()
+        ));
+        out.push_str(&format!(
+            "display_single_count = {}\n",
+            cfg.display_single_count
+        ));
+        out.push_str(&format!("amount_prefix = {}\n\n", cfg.amount_prefix));
+
+        out.push_str("[appearance]\n");
+        out.push_str("# none | chat | pill\n");
+        out.push_str(&format!(
+            "entry_background = \"{}\"\n",
+            cfg.entry_background.as_str()
+        ));
+        out.push_str(&format!(
+            "background_opacity = {:.2}\n",
+            cfg.background_opacity
+        ));
+        out.push_str(&format!("text_shadow = {}\n", cfg.text_shadow));
+        out.push_str("# Minecraft color name (e.g. \"WHITE\", \"AQUA\") or hex (\"#FFFFFF\")\n");
+        out.push_str(&format!(
+            "default_color = \"{}\"\n",
+            format_color(cfg.default_color_rgb)
+        ));
+        out.push_str(&format!("ignore_rarity = {}\n", cfg.ignore_rarity));
+        out.push_str(&format!(
+            "xp_color = \"{}\"\n\n",
+            format_color(cfg.xp_color_rgb)
+        ));
+
+        out.push_str("[filters]\n");
         out.push_str(&format!("show_items = {}\n", cfg.show_items));
         out.push_str(&format!("show_xp = {}\n", cfg.show_xp));
         out.push_str(&format!("show_arrows = {}\n", cfg.show_arrows));
-        out.push_str(&format!("merge_pickups = {}\n", cfg.merge_pickups));
-        out.push_str(&format!("show_background = {}\n", cfg.show_background));
-        out.push_str(&format!("show_icons = {}\n", cfg.show_icons));
-        out.push_str("\n# Suppress specific item IDs (e.g. [\"minecraft:dirt\", \"cobblestone\"])\n");
-        if cfg.ignore_items.is_empty() {
-            out.push_str("ignore_items = []\n");
-        } else {
-            let escaped: Vec<String> = cfg
-                .ignore_items
-                .iter()
-                .map(|id| format!("\"{}\"", escape_toml_string(id)))
-                .collect();
-            out.push_str(&format!("ignore_items = [{}]\n", escaped.join(", ")));
-        }
+        out.push_str(&format!(
+            "ignore_items = {}\n",
+            format_toml_string_array(&cfg.ignore_items)
+        ));
+        out.push_str("# If non-empty, only listed item IDs are shown\n");
+        out.push_str(&format!(
+            "allow_items = {}\n",
+            format_toml_string_array(&cfg.allow_items)
+        ));
         out
     }
 
@@ -239,70 +463,160 @@ impl Config {
             let val = raw_val.trim();
 
             match key {
-                "anchor" => match parse_toml_string(val).and_then(|s| Anchor::parse(&s)) {
-                    Some(anchor) => config.anchor = anchor,
-                    None => warnings.push(format!("line {line_no}: invalid anchor `{val}`")),
+                // [behavior] (+ legacy aliases)
+                "combine_entries" | "merge_pickups" => match parse_bool(val) {
+                    Some(v) => config.combine_entries = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
-                "offset_x" => match val.replace('_', "").parse::<i32>() {
-                    Ok(v) => config.offset_x = v,
-                    Err(_) => warnings.push(format!("line {line_no}: invalid offset_x `{val}`")),
+                "add_experience_values" => match parse_bool(val) {
+                    Some(v) => config.add_experience_values = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
-                "offset_y" => match val.replace('_', "").parse::<i32>() {
-                    Ok(v) => config.offset_y = v,
-                    Err(_) => warnings.push(format!("line {line_no}: invalid offset_y `{val}`")),
+                "disable_in_creative" => match parse_bool(val) {
+                    Some(v) => config.disable_in_creative = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
-                "scale" => match val.replace('_', "").parse::<f32>() {
-                    Ok(v) if v.is_finite() => config.scale = v,
-                    _ => warnings.push(format!("line {line_no}: invalid scale `{val}`")),
+                "display_time_secs" | "display_duration_secs" => match parse_non_neg_f32(val) {
+                    Some(v) => config.display_time_secs = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
-                "display_duration_secs" => match val.replace('_', "").parse::<f32>() {
-                    Ok(v) if v.is_finite() && v >= 0.0 => config.display_duration_secs = v,
-                    _ => warnings.push(format!(
-                        "line {line_no}: invalid display_duration_secs `{val}`"
-                    )),
+                "fade_duration_secs" => match parse_non_neg_f32(val) {
+                    Some(v) => config.fade_duration_secs = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
-                "fade_duration_secs" => match val.replace('_', "").parse::<f32>() {
-                    Ok(v) if v.is_finite() && v >= 0.0 => config.fade_duration_secs = v,
-                    _ => warnings.push(format!(
-                        "line {line_no}: invalid fade_duration_secs `{val}`"
-                    )),
+                "move_duration_secs" => match parse_non_neg_f32(val) {
+                    Some(v) => config.move_duration_secs = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "move_out_of_screen" => match parse_bool(val) {
+                    Some(v) => config.move_out_of_screen = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "fade_away" => match parse_bool(val) {
+                    Some(v) => config.fade_away = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
                 "max_entries" => match val.replace('_', "").parse::<usize>() {
                     Ok(v) => config.max_entries = v,
-                    Err(_) => warnings.push(format!("line {line_no}: invalid max_entries `{val}`")),
+                    Err(_) => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
+                "max_height_ratio" => match parse_non_neg_f32(val) {
+                    Some(v) => config.max_height_ratio = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "hide_under_debug" => match parse_bool(val) {
+                    Some(v) => config.hide_under_debug = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+
+                // [display] (+ legacy aliases)
+                "anchor" | "screen_corner" => {
+                    match parse_toml_string(val).and_then(|s| Anchor::parse(&s)) {
+                        Some(anchor) => config.anchor = anchor,
+                        None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                    }
+                }
+                "offset_x" => match val.replace('_', "").parse::<i32>() {
+                    Ok(v) => config.offset_x = v,
+                    Err(_) => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "offset_y" => match val.replace('_', "").parse::<i32>() {
+                    Ok(v) => config.offset_y = v,
+                    Err(_) => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "scale" => match val.replace('_', "").parse::<f32>() {
+                    Ok(v) if v.is_finite() => config.scale = v,
+                    _ => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "row_spacing" => match val.replace('_', "").parse::<i32>() {
+                    Ok(v) => config.row_spacing = v,
+                    Err(_) => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "draw_icons" | "show_icons" | "draw_sprites" => match parse_bool(val) {
+                    Some(v) => config.draw_icons = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "icon_size" => match parse_non_neg_f32(val) {
+                    Some(v) => config.icon_size = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "display_item_name" => match parse_bool(val) {
+                    Some(v) => config.display_item_name = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "display_amount" => {
+                    match parse_toml_string(val).and_then(|s| DisplayAmount::parse(&s)) {
+                        Some(mode) => config.display_amount = mode,
+                        None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                    }
+                }
+                "display_single_count" => match parse_bool(val) {
+                    Some(v) => config.display_single_count = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "amount_prefix" => match parse_bool(val) {
+                    Some(v) => config.amount_prefix = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+
+                // [appearance] (+ legacy aliases)
+                "entry_background" => {
+                    match parse_toml_string(val).and_then(|s| EntryBackground::parse(&s)) {
+                        Some(bg) => config.entry_background = bg,
+                        None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                    }
+                }
+                "show_background" => match parse_bool(val) {
+                    Some(true) => config.entry_background = EntryBackground::Pill,
+                    Some(false) => config.entry_background = EntryBackground::None,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "background_opacity" => match parse_non_neg_f32(val) {
+                    Some(v) => config.background_opacity = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "text_shadow" => match parse_bool(val) {
+                    Some(v) => config.text_shadow = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "default_color" => {
+                    match parse_toml_string(val).and_then(|s| parse_color(&s)) {
+                        Some(rgb) => config.default_color_rgb = rgb,
+                        None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                    }
+                }
+                "ignore_rarity" => match parse_bool(val) {
+                    Some(v) => config.ignore_rarity = v,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+                "xp_color" => match parse_toml_string(val).and_then(|s| parse_color(&s)) {
+                    Some(rgb) => config.xp_color_rgb = rgb,
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
+                },
+
+                // [filters]
                 "show_items" => match parse_bool(val) {
                     Some(v) => config.show_items = v,
-                    None => warnings.push(format!("line {line_no}: invalid show_items `{val}`")),
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
                 "show_xp" => match parse_bool(val) {
                     Some(v) => config.show_xp = v,
-                    None => warnings.push(format!("line {line_no}: invalid show_xp `{val}`")),
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
                 "show_arrows" => match parse_bool(val) {
                     Some(v) => config.show_arrows = v,
-                    None => warnings.push(format!("line {line_no}: invalid show_arrows `{val}`")),
-                },
-                "merge_pickups" => match parse_bool(val) {
-                    Some(v) => config.merge_pickups = v,
-                    None => {
-                        warnings.push(format!("line {line_no}: invalid merge_pickups `{val}`"))
-                    }
-                },
-                "show_background" => match parse_bool(val) {
-                    Some(v) => config.show_background = v,
-                    None => warnings.push(format!(
-                        "line {line_no}: invalid show_background `{val}`"
-                    )),
-                },
-                "show_icons" => match parse_bool(val) {
-                    Some(v) => config.show_icons = v,
-                    None => warnings.push(format!("line {line_no}: invalid show_icons `{val}`")),
+                    None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
                 "ignore_items" => match parse_string_array(val) {
                     Ok(items) => config.ignore_items = items,
                     Err(err) => {
                         warnings.push(format!("line {line_no}: invalid ignore_items ({err})"))
+                    }
+                },
+                "allow_items" => match parse_string_array(val) {
+                    Ok(items) => config.allow_items = items,
+                    Err(err) => {
+                        warnings.push(format!("line {line_no}: invalid allow_items ({err})"))
                     }
                 },
                 other => warnings.push(format!("line {line_no}: unknown key `{other}`")),
@@ -329,12 +643,96 @@ pub fn normalize_item_id(raw: &str) -> String {
     }
 }
 
+/// Parse a Minecraft chat color name or `#RRGGBB` / `0xRRGGBB` hex string.
+pub fn parse_color(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        return (hex.len() == 6)
+            .then(|| u32::from_str_radix(hex, 16).ok())
+            .flatten();
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return (hex.len() == 6)
+            .then(|| u32::from_str_radix(hex, 16).ok())
+            .flatten();
+    }
+    match s.to_ascii_uppercase().replace('-', "_").as_str() {
+        "BLACK" => Some(0x000000),
+        "DARK_BLUE" => Some(0x0000AA),
+        "DARK_GREEN" => Some(0x00AA00),
+        "DARK_AQUA" => Some(0x00AAAA),
+        "DARK_RED" => Some(0xAA0000),
+        "DARK_PURPLE" => Some(0xAA00AA),
+        "GOLD" => Some(0xFFAA00),
+        "GRAY" | "GREY" => Some(0xAAAAAA),
+        "DARK_GRAY" | "DARK_GREY" => Some(0x555555),
+        "BLUE" => Some(0x5555FF),
+        "GREEN" => Some(0x55FF55),
+        "AQUA" => Some(0x55FFFF),
+        "RED" => Some(0xFF5555),
+        "LIGHT_PURPLE" => Some(0xFF55FF),
+        "YELLOW" => Some(0xFFFF55),
+        "WHITE" => Some(0xFFFFFF),
+        _ => None,
+    }
+}
+
+/// Format an RGB value as a known Minecraft color name or `#RRGGBB`.
+pub fn format_color(rgb: u32) -> String {
+    match rgb & 0x00FF_FFFF {
+        0x000000 => "BLACK".to_string(),
+        0x0000AA => "DARK_BLUE".to_string(),
+        0x00AA00 => "DARK_GREEN".to_string(),
+        0x00AAAA => "DARK_AQUA".to_string(),
+        0xAA0000 => "DARK_RED".to_string(),
+        0xAA00AA => "DARK_PURPLE".to_string(),
+        0xFFAA00 => "GOLD".to_string(),
+        0xAAAAAA => "GRAY".to_string(),
+        0x555555 => "DARK_GRAY".to_string(),
+        0x5555FF => "BLUE".to_string(),
+        0x55FF55 => "GREEN".to_string(),
+        0x55FFFF => "AQUA".to_string(),
+        0xFF5555 => "RED".to_string(),
+        0xFF55FF => "LIGHT_PURPLE".to_string(),
+        0xFFFF55 => "YELLOW".to_string(),
+        0xFFFFFF => "WHITE".to_string(),
+        other => format!("#{other:06X}"),
+    }
+}
+
+fn normalize_id_list(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let id = normalize_item_id(entry);
+        if !id.is_empty() && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn format_toml_string_array(items: &[String]) -> String {
+    if items.is_empty() {
+        return "[]".to_string();
+    }
+    let escaped: Vec<String> = items
+        .iter()
+        .map(|id| format!("\"{}\"", escape_toml_string(id)))
+        .collect();
+    format!("[{}]", escaped.join(", "))
+}
+
 fn parse_bool(raw: &str) -> Option<bool> {
     match raw {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
     }
+}
+
+fn parse_non_neg_f32(raw: &str) -> Option<f32> {
+    let v = raw.replace('_', "").parse::<f32>().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
 }
 
 fn escape_toml_string(s: &str) -> String {
@@ -457,7 +855,7 @@ fn collect_toml_statements(input: &str) -> Vec<(usize, String)> {
         if clean.is_empty() {
             continue;
         }
-        // Ignore section headers like `[general]` if a user adds one.
+        // Ignore section headers like `[behavior]`, `[display]`, etc.
         if pending.is_none() && clean.starts_with('[') && clean.ends_with(']') {
             continue;
         }
@@ -521,82 +919,92 @@ mod tests {
         let parsed = Config::from_toml(&toml);
         assert!(parsed.warnings.is_empty(), "warnings: {:?}", parsed.warnings);
         assert_eq!(parsed.config, default);
+        assert_eq!(default.entry_background, EntryBackground::None);
+        assert_eq!(default.anchor, Anchor::BottomRight);
+        assert!(default.amount_prefix);
+        assert!(default.move_out_of_screen);
     }
 
     #[test]
-    fn parses_custom_values_and_multiline_ignore_list() {
+    fn parses_sections_colors_and_filters() {
         let raw = r#"
-            # User overrides
+            [behavior]
+            combine_entries = false
+            move_duration_secs = 0.35
+            move_out_of_screen = false
+            fade_away = false
+            max_entries = 12
+
+            [display]
             anchor = "top-left"
-            offset_x = 16
-            offset_y = 20
-            scale = 1.5
-            display_duration_secs = 6.0
-            fade_duration_secs = 0.75
-            max_entries = 8
-            show_items = true
-            show_xp = false
-            show_arrows = false
-            merge_pickups = false
-            show_background = false
-            show_icons = true
-            ignore_items = [
-                "cobblestone", # spam block
-                "minecraft:dirt",
-                "DIRT",
-            ]
+            offset_x = 12
+            offset_y = 16
+            scale = 1.25
+            display_amount = "off"
+            display_single_count = false
+            amount_prefix = false
+
+            [appearance]
+            entry_background = "chat"
+            default_color = "#55AAFF"
+            ignore_rarity = true
+            xp_color = "YELLOW"
+
+            [filters]
+            ignore_items = ["cobblestone", "minecraft:dirt", "DIRT"]
+            allow_items = ["diamond", "cobblestone"]
         "#;
         let parsed = Config::from_toml(raw);
         assert!(parsed.warnings.is_empty(), "warnings: {:?}", parsed.warnings);
         let cfg = parsed.config;
+        assert!(!cfg.combine_entries);
+        assert!((cfg.move_duration_secs - 0.35).abs() < 1e-5);
+        assert!(!cfg.move_out_of_screen);
+        assert!(!cfg.fade_away);
+        assert_eq!(cfg.max_entries, 12);
         assert_eq!(cfg.anchor, Anchor::TopLeft);
-        assert_eq!(cfg.offset_x, 16);
-        assert_eq!(cfg.offset_y, 20);
-        assert!((cfg.scale - 1.5).abs() < 1e-5);
-        assert!((cfg.display_duration_secs - 6.0).abs() < 1e-5);
-        assert!((cfg.fade_duration_secs - 0.75).abs() < 1e-5);
-        assert_eq!(cfg.max_entries, 8);
-        assert!(cfg.show_items);
-        assert!(!cfg.show_xp);
-        assert!(!cfg.show_arrows);
-        assert!(!cfg.merge_pickups);
-        assert!(!cfg.show_background);
-        assert!(cfg.show_icons);
-        assert_eq!(
-            cfg.ignore_items,
-            vec!["minecraft:cobblestone", "minecraft:dirt"]
-        );
-        assert!(cfg.is_item_ignored("cobblestone"));
-        assert!(cfg.is_item_ignored("minecraft:COBBLESTONE"));
-        assert!(!cfg.is_item_ignored("minecraft:diamond"));
+        assert_eq!(cfg.display_amount, DisplayAmount::Off);
+        assert!(!cfg.display_single_count);
+        assert!(!cfg.amount_prefix);
+        assert_eq!(cfg.entry_background, EntryBackground::Chat);
+        assert_eq!(cfg.default_color_rgb, 0x55AAFF);
+        assert!(cfg.ignore_rarity);
+        assert_eq!(cfg.xp_color_rgb, 0xFFFF55);
+        // Whitelist + blacklist combined: cobblestone is ignored even though allowed.
+        assert!(cfg.is_item_allowed("minecraft:diamond"));
+        assert!(!cfg.is_item_allowed("minecraft:cobblestone"));
+        assert!(!cfg.is_item_allowed("minecraft:stone"));
     }
 
     #[test]
-    fn clamps_out_of_range_values_and_warns_on_bad_entries() {
+    fn supports_legacy_aliases_and_clamps_ranges() {
         let raw = r#"
-            anchor = "center"
+            merge_pickups = false
+            display_duration_secs = 2.5
+            show_background = true
+            show_icons = false
             scale = 99.0
             max_entries = 0
-            display_duration_secs = -3.0
-            unknown_option = true
+            unknown_key = true
         "#;
         let parsed = Config::from_toml(raw);
-        assert_eq!(parsed.warnings.len(), 3);
-        assert_eq!(parsed.config.anchor, Anchor::BottomRight);
+        assert_eq!(parsed.warnings.len(), 1);
+        assert!(!parsed.config.combine_entries);
+        assert!((parsed.config.display_time_secs - 2.5).abs() < 1e-5);
+        assert_eq!(parsed.config.entry_background, EntryBackground::Pill);
+        assert!(!parsed.config.draw_icons);
         assert!((parsed.config.scale - MAX_SCALE).abs() < 1e-5);
         assert_eq!(parsed.config.max_entries, MIN_MAX_ENTRIES);
-        assert!((parsed.config.display_duration_secs - 4.0).abs() < 1e-5);
     }
 
     #[test]
-    fn anchor_helpers_match_screen_edges() {
-        assert!(!Anchor::TopLeft.is_right());
-        assert!(!Anchor::TopLeft.is_bottom());
-        assert!(Anchor::TopRight.is_right());
-        assert!(!Anchor::TopRight.is_bottom());
-        assert!(!Anchor::BottomLeft.is_right());
-        assert!(Anchor::BottomLeft.is_bottom());
-        assert!(Anchor::BottomRight.is_right());
-        assert!(Anchor::BottomRight.is_bottom());
+    fn color_parser_accepts_names_and_hex() {
+        assert_eq!(parse_color("aqua"), Some(0x55FFFF));
+        assert_eq!(parse_color("LIGHT_PURPLE"), Some(0xFF55FF));
+        assert_eq!(parse_color("#80ff20"), Some(0x80FF20));
+        assert_eq!(parse_color("0xFFAA00"), Some(0xFFAA00));
+        assert_eq!(parse_color("not_a_color"), None);
+        assert_eq!(format_color(0x55FFFF), "AQUA");
+        assert_eq!(format_color(0x123456), "#123456");
     }
 }
