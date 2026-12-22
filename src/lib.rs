@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use mod_api::{
     self, ClientHost, ClientLevelUnloadEvent, ClientTakeItemEntityEvent, ClientTickPostEvent,
     ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, Corner, DrawContext,
-    HostSide, Hooks, Identifier, ItemRarity as ApiRarity, ItemResource, ItemStack,
+    HostSide, Hooks, Identifier, ItemKey, ItemRarity as ApiRarity, ItemResource, ItemStack,
     RegisterConfigsEvent, Registrar, RegistrationContext, RenderGuiPostEvent, SettingChangedEvent,
     SettingSpec, SettingValue,
 };
@@ -69,7 +69,6 @@ impl PickUpNotifier {
         let cfg = parsed.config.clone();
         if let Ok(mut state) = self.state.lock() {
             if state.synced_host_settings {
-                // Keep live Options > Mods widget values; reload TOML-only filter lists.
                 state.config.ignore_items = parsed.config.ignore_items;
                 state.config.allow_items = parsed.config.allow_items;
                 state.config.disable_in_creative = parsed.config.disable_in_creative;
@@ -78,15 +77,13 @@ impl PickUpNotifier {
             }
         }
         eprintln!(
-            "[{MOD_ID}] config loaded: file={} anchor={} bg={} max={} scale={:.2} icons={} ignore={} allow={}",
+            "[{MOD_ID}] config loaded: file={} anchor={} bg={} max={} scale={:.2} icons={}",
             file.file,
             cfg.anchor.as_str(),
             cfg.entry_background.as_str(),
             cfg.max_entries,
             cfg.scale,
-            cfg.draw_icons,
-            cfg.ignore_items.len(),
-            cfg.allow_items.len()
+            cfg.draw_icons
         );
     }
 
@@ -197,6 +194,7 @@ impl PickUpNotifier {
     fn record_pickup(&self, pickup: PickupEvent, icon_stack: Option<ItemStack>, source: &str) {
         if let Ok(mut state) = self.state.lock() {
             let config = state.config.clone();
+            let has_stack = icon_stack.is_some();
             let recorded = state.tracker.record(pickup.clone(), &config);
             if recorded
                 && let Some(stack) = icon_stack
@@ -213,9 +211,11 @@ impl PickUpNotifier {
                 state.prune_icon_stacks();
             }
             eprintln!(
-                "[{MOD_ID}] pickup ({source}): {} x{} -> recorded={recorded} active={}",
+                "[{MOD_ID}] pickup ({source}): id={:?} name={} x{} stack={} -> recorded={recorded} active={}",
+                pickup.kind.item_id(),
                 pickup.kind.display_name(),
                 pickup.count,
+                has_stack,
                 state.tracker.len()
             );
         }
@@ -276,52 +276,122 @@ fn add_setting(registrar: &mut dyn Registrar, category: &str, spec: SettingSpec)
     }
 }
 
+/// Remove legacy Minecraft `§x` formatting codes from display names.
+pub fn strip_formatting_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '§' {
+            let _ = chars.next();
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Convert a display name like `"Ender Pearl"` into `"ender_pearl"`.
+pub fn slug_from_display_name(raw_name: &str) -> String {
+    let cleaned = strip_formatting_codes(raw_name);
+    let mut slug = String::new();
+    let mut last_underscore = false;
+    for ch in cleaned.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_underscore = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_')
+            && !slug.is_empty()
+            && !last_underscore
+        {
+            slug.push('_');
+            last_underscore = true;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    slug
+}
+
+/// Resolve a real registry item ID from a client entity's display name when `stack` is absent.
+/// Falls back to a unique `pickup_unknown:<slug>` ID so distinct items never merge together.
+fn resolve_item_id_from_name(host: &dyn ClientHost, raw_name: &str) -> String {
+    let cleaned = strip_formatting_codes(raw_name);
+    let trimmed = cleaned.trim();
+    if trimmed.contains(':') {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Ok(ident) = Identifier::parse(&lower)
+            && host.item_key(&ident).is_some()
+        {
+            return lower;
+        }
+    }
+    let slug = slug_from_display_name(trimmed);
+    if !slug.is_empty() {
+        let candidate = format!("minecraft:{slug}");
+        if let Ok(ident) = Identifier::parse(&candidate)
+            && host.item_key(&ident).is_some()
+        {
+            return candidate;
+        }
+        return format!("pickup_unknown:{slug}");
+    }
+    "pickup_unknown:item".to_string()
+}
+
 fn item_pickup_from_entity(
     host: &mut dyn ClientHost,
     event: &ClientTakeItemEntityEvent,
 ) -> (Option<PickupEvent>, Option<ItemStack>, &'static str) {
-    if let Some(item_entity) = host.item_entity(event.collected) {
-        if let Some(stack) = item_entity.stack(host) {
-            let item_id = stack.item().id(host);
-            let count = if event.amount > 0 {
-                event.amount.unsigned_abs()
-            } else {
-                stack.count().max(1)
-            };
-            let resource = ItemResource::of(&stack);
-            let rarity = map_api_rarity(resource.rarity(host), &item_id);
-            let custom_name = stack.display_name_plain(host);
-            let icon_stack = resource.to_stack(1);
-            return (
-                Some(PickupEvent::new(
-                    PickupKind::item(&item_id, custom_name.as_deref(), rarity),
-                    count,
-                )),
-                icon_stack,
-                "item_stack",
-            );
-        }
-        let fallback_name = event.collected.name(host);
-        let count = event.amount.max(1).unsigned_abs();
+    if let Some(item_entity) = host.item_entity(event.collected)
+        && let Some(stack) = item_entity.stack(host)
+    {
+        let item_id = stack.item().id(host);
+        let count = if event.amount > 0 {
+            event.amount.unsigned_abs()
+        } else {
+            stack.count().max(1)
+        };
+        let resource = ItemResource::of(&stack);
+        let rarity = map_api_rarity(resource.rarity(host), &item_id);
+        let custom_name = stack.display_name_plain(host);
+        let icon_stack = resource.to_stack(1);
         return (
             Some(PickupEvent::new(
-                PickupKind::item("minecraft:item", fallback_name.as_deref(), ItemRarity::Common),
+                PickupKind::item(&item_id, custom_name.as_deref(), rarity),
                 count,
             )),
-            None,
-            "item_entity_no_stack",
+            icon_stack,
+            "item_stack",
         );
     }
 
-    let fallback_name = event.collected.name(host);
+    // Fallback when Horizon's client does not expose `ItemEntityRef::stack` directly:
+    // resolve the real registry ID from the entity's display name so icons, rarity colors,
+    // filters, and per-item merging all stay accurate.
+    let raw_name = event
+        .collected
+        .name(host)
+        .map(|s| strip_formatting_codes(&s))
+        .unwrap_or_default();
+    let trimmed_name = raw_name.trim();
+    let resolved_id = resolve_item_id_from_name(host, trimmed_name);
+    let rarity = rarity_for_item_id(&resolved_id);
+    let display_name = (!trimmed_name.is_empty()).then_some(trimmed_name);
     let count = event.amount.max(1).unsigned_abs();
+    let source = if resolved_id.starts_with("pickup_unknown:") {
+        "name_unknown"
+    } else {
+        "name_resolved"
+    };
+
     (
         Some(PickupEvent::new(
-            PickupKind::item("minecraft:item", fallback_name.as_deref(), ItemRarity::Common),
+            PickupKind::item(&resolved_id, display_name, rarity),
             count,
         )),
         None,
-        "item_name_fallback",
+        source,
     )
 }
 
@@ -831,6 +901,39 @@ impl Hooks for PickUpNotifier {
     }
 }
 
+enum ResolvedIcon<'a> {
+    None,
+    XpOrb,
+    Stack(&'a ItemStack),
+    Item(ItemKey),
+}
+
+fn resolve_icon<'a>(
+    host: &dyn ClientHost,
+    config: &Config,
+    entry: &NotificationEntry,
+    icon_stacks: &'a HashMap<u64, ItemStack>,
+) -> ResolvedIcon<'a> {
+    if !config.draw_icons {
+        return ResolvedIcon::None;
+    }
+    match &entry.kind {
+        PickupKind::Xp => ResolvedIcon::XpOrb,
+        PickupKind::Item { id, .. } | PickupKind::Arrow { id, .. } => {
+            if let Some(stack) = icon_stacks.get(&entry.seq) {
+                return ResolvedIcon::Stack(stack);
+            }
+            if !id.starts_with("pickup_unknown:")
+                && let Ok(ident) = Identifier::parse(id)
+                && let Some(key) = host.item_key(&ident)
+            {
+                return ResolvedIcon::Item(key);
+            }
+            ResolvedIcon::None
+        }
+    }
+}
+
 fn draw_notifications(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
@@ -857,12 +960,11 @@ fn draw_notifications(
     } else {
         0.0
     };
-    let icon_gap = if config.draw_icons { 4.0 * scale } else { 0.0 };
+    let icon_gap = 4.0 * scale;
     let text_h = 8.0 * scale;
     let row_h = icon_size.max(text_h) + pad_y * 2.0;
     let row_gap = config.row_spacing as f32 * scale;
 
-    // Limit visible rows by configured max_height_ratio while keeping the newest entries.
     let max_h = (gui_h * config.max_height_ratio).max(row_h);
     let max_rows = (((max_h + row_gap) / (row_h + row_gap)).floor() as usize)
         .max(1)
@@ -893,13 +995,15 @@ fn draw_notifications(
             continue;
         }
 
+        let icon = resolve_icon(host, config, entry, icon_stacks);
+        let has_icon = !matches!(icon, ResolvedIcon::None);
         let label = entry.formatted_label(config);
         let text_w = if label.is_empty() {
             0.0
         } else {
             draw.text_width(&label) * scale
         };
-        let content_w = match (config.draw_icons, !label.is_empty()) {
+        let content_w = match (has_icon, !label.is_empty()) {
             (true, true) => icon_size + icon_gap + text_w,
             (true, false) => icon_size,
             (false, true) => text_w,
@@ -949,18 +1053,16 @@ fn draw_notifications(
         }
 
         let (text_x, icon_x) = if config.anchor.is_right() {
-            // Outer-edge icon on the right: `3x Chest [icon]`
             let icon_x = x + box_w - accent_w - pad_x - icon_size;
-            let text_x = if config.draw_icons {
+            let text_x = if has_icon {
                 icon_x - icon_gap - text_w
             } else {
                 x + box_w - accent_w - pad_x - text_w
             };
             (text_x, icon_x)
         } else {
-            // Outer-edge icon on the left: `[icon] 3x Chest`
             let icon_x = x + accent_w + pad_x;
-            let text_x = if config.draw_icons {
+            let text_x = if has_icon {
                 icon_x + icon_size + icon_gap
             } else {
                 icon_x
@@ -968,15 +1070,16 @@ fn draw_notifications(
             (text_x, icon_x)
         };
 
-        if config.draw_icons {
+        if has_icon {
             let icon_y = (y + (row_h - icon_size) * 0.5).round();
             let draw_icon_x = if slide <= 0.001 {
                 icon_x.round()
             } else {
                 icon_x
             };
-            match &entry.kind {
-                PickupKind::Xp => {
+            match icon {
+                ResolvedIcon::None => {}
+                ResolvedIcon::XpOrb => {
                     let orb_pad = 2.0 * scale;
                     let orb_size = (icon_size - orb_pad * 2.0).max(2.0);
                     draw.fill_gradient(
@@ -985,16 +1088,17 @@ fn draw_notifications(
                         argb(config.xp_color_rgb, alpha),
                     );
                 }
-                PickupKind::Item { id, .. } | PickupKind::Arrow { id, .. } => {
-                    let drew_stack = icon_stacks
-                        .get(&entry.seq)
-                        .is_some_and(|stack| draw.item_stack(stack, [draw_icon_x, icon_y], icon_size));
-                    if !drew_stack
+                ResolvedIcon::Stack(stack) => {
+                    if !draw.item_stack(stack, [draw_icon_x, icon_y], icon_size)
+                        && let Some(id) = entry.kind.item_id()
                         && let Ok(ident) = Identifier::parse(id)
                         && let Some(item_key) = host.item_key(&ident)
                     {
                         let _ = draw.item(item_key, [draw_icon_x, icon_y], icon_size);
                     }
+                }
+                ResolvedIcon::Item(item_key) => {
+                    let _ = draw.item(item_key, [draw_icon_x, icon_y], icon_size);
                 }
             }
         }
@@ -1021,5 +1125,24 @@ fn draw_notifications(
         }
 
         y += (row_h + row_gap).round();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_legacy_codes_and_builds_item_slugs() {
+        assert_eq!(strip_formatting_codes("§bEnder Pearl§r"), "Ender Pearl");
+        assert_eq!(slug_from_display_name("Ender Pearl"), "ender_pearl");
+        assert_eq!(
+            slug_from_display_name("§6Enchanted Golden Apple"),
+            "enchanted_golden_apple"
+        );
+        assert_eq!(
+            slug_from_display_name("Iron-Horse Armor"),
+            "iron_horse_armor"
+        );
     }
 }

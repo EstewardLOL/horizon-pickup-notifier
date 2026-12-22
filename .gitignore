@@ -1,1 +1,4 @@
 horizon-pickup-notifier.code-workspace
+/target/
+/.horizon/
+/mod.wasm

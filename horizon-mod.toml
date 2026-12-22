@@ -1,9 +1,13 @@
 id = "pickup_notifier"
 name = "Pick Up Notifier"
-version = "2.0.0"
+version = "2.1.0"
 description = "Shows picked-up items and counts cleanly in the corner."
 authors = ["ExwrLOL"]
 license = "MIT"
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
+
+[wasm]
+sha512 = "1cbc2f10cd75b82d5062b8ae802f5590b66e002777a932ee474adab3a6a3a7f3fff94f5f4b99d8f1599f5d6c5c2048f8c3a132a5a795ee4ebb47f2c5de607d92"
+toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

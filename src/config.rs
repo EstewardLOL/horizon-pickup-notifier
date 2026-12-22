@@ -463,7 +463,6 @@ impl Config {
             let val = raw_val.trim();
 
             match key {
-                // [behavior] (+ legacy aliases)
                 "combine_entries" | "merge_pickups" => match parse_bool(val) {
                     Some(v) => config.combine_entries = v,
                     None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
@@ -508,8 +507,6 @@ impl Config {
                     Some(v) => config.hide_under_debug = v,
                     None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
-
-                // [display] (+ legacy aliases)
                 "anchor" | "screen_corner" => {
                     match parse_toml_string(val).and_then(|s| Anchor::parse(&s)) {
                         Some(anchor) => config.anchor = anchor,
@@ -558,8 +555,6 @@ impl Config {
                     Some(v) => config.amount_prefix = v,
                     None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
-
-                // [appearance] (+ legacy aliases)
                 "entry_background" => {
                     match parse_toml_string(val).and_then(|s| EntryBackground::parse(&s)) {
                         Some(bg) => config.entry_background = bg,
@@ -593,8 +588,6 @@ impl Config {
                     Some(rgb) => config.xp_color_rgb = rgb,
                     None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
                 },
-
-                // [filters]
                 "show_items" => match parse_bool(val) {
                     Some(v) => config.show_items = v,
                     None => warnings.push(format!("line {line_no}: invalid {key} `{val}`")),
@@ -970,7 +963,6 @@ mod tests {
         assert_eq!(cfg.default_color_rgb, 0x55AAFF);
         assert!(cfg.ignore_rarity);
         assert_eq!(cfg.xp_color_rgb, 0xFFFF55);
-        // Whitelist + blacklist combined: cobblestone is ignored even though allowed.
         assert!(cfg.is_item_allowed("minecraft:diamond"));
         assert!(!cfg.is_item_allowed("minecraft:cobblestone"));
         assert!(!cfg.is_item_allowed("minecraft:stone"));
