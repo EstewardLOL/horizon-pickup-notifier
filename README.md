@@ -1,3 +1,7 @@
+> **Archived — Moved to [Hud Utils](https://github.com/EstewardLOL/horizon-hud-utils)**
+>
+> This repository is no longer maintained. All features now live inside **[horizon-hud-utils](https://github.com/EstewardLOL/horizon-hud-utils)** (`hud_utils`), alongside ArmorHUD, AppleSkin, and Pick Up Notifier in one mod.
+
 # Pick Up Notifier (Horizon WebAssembly Mod)
 
 A client-side **Horizon (Minecraft 26.3 in Rust)** mod that shows subtle, animated on-screen notifications whenever you pick up items, experience orbs, or arrows—packaged as a **sandboxed WebAssembly `.hmod`** (`kind = "mod"`, `mod.wasm`).
